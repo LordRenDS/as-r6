@@ -9,6 +9,13 @@ Native minimalist Windows desktop configuration and firmware update utility for 
 - **System Tray & Autostart**: `tray-icon`, `image` (dynamic 32x32 RGBA battery badge), `winreg` (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with `--minimized`)
 - **Firmware OTA/DFU & Storage**: `reqwest` (`rustls`), `serde`, `serde_json`, `rfd`
 
+## Repository Layout
+- `src/protocol/` (`mod.rs`, `commands.rs`, `device.rs`): VID/PID discovery, `MI_02` selection, 65-byte report builders/parsers, retry state machine, `R6Device`, `R6DeviceManager`, `MouseState`
+- `src/dfu/` (`mod.rs`, `hex_parser.rs`, `manifest.rs`, `updater.rs`): Intel HEX parser, XOR-`0x55` DFU packet builder, `env-models.json` online fetcher, bundled offline `.hex` recovery, single/dual-MCU DFU orchestrators
+- `src/ui/` (`mod.rs`, `theme.rs`, `i18n.rs`, `worker.rs`, `dashboard.rs`, `performance.rs`, `buttons.rs`, `macros.rs`, `firmware.rs`, `system.rs`): `eframe::App` (`logic` + `ui` on `eframe 0.37`), non-blocking background worker with Demo Mode, bilingual RU/EN UI
+- `src/config.rs`, `src/autostart.rs`, `src/tray.rs`, `src/main.rs`: `%APPDATA%\as-r6\settings.json`, Windows Registry autostart, dynamic 32x32 battery tray icon & menu
+- `docs/PROTOCOL.md`, `README.md`, `README.ru.md`: full protocol specification and bilingual documentation
+
 ## Hardware & Protocol Invariants (`VID 0x373E`)
 - **PIDs**: Wired Mouse `0x0021`, 8K Dongle `0x0022`, Mouse Bootloader `0xB021`, 8K Dongle Bootloader `0xB022`.
 - **Interface**: Select `MI_02` (or 65-byte Feature Report collection in DFU mode).
