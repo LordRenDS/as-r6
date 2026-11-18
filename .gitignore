@@ -1,0 +1,6 @@
+/target/
+/in/
+/.agents/plugins/
+*.pdb
+.DS_Store
+Thumbs.db
