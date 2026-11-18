@@ -12,8 +12,8 @@ use super::commands::{
 };
 use super::{
     HidDeviceSummary, HidTransport, ProtocolError, RealHidTransport, DEFAULT_DELAY_MS,
-    MAX_BUSY_POLLS, MAX_OUTER_RETRIES, PID_R6_DONGLE_8K, PID_R6_WIRED, REPORT_LEN, STATUS_OK,
-    TARGET_DONGLE_MCU0, TARGET_DONGLE_RF_MCU1, TARGET_MOUSE,
+    MAX_BUSY_POLLS, MAX_OUTER_RETRIES, PID_R6_DONGLE_8K, PID_R6_WIRED, REPORT_LEN, STATUS_ALT_OK,
+    STATUS_OK, TARGET_DONGLE_MCU0, TARGET_DONGLE_RF_MCU1, TARGET_MOUSE,
 };
 
 /// Complete configuration and telemetry snapshot for an AttackShark R6 mouse
@@ -173,41 +173,14 @@ impl<T: HidTransport> R6Device<T> {
         req: &[u8; REPORT_LEN],
         delay_ms: u64,
     ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-        let mut last_status = 0u8;
-        for attempt in 0..MAX_OUTER_RETRIES {
-            if attempt > 0 {
-                sleep_if_nonzero(delay_ms);
-            }
-            self.transport.send_feature_report(req)?;
-            sleep_if_nonzero(delay_ms);
-
-            let mut resp = self.transport.get_feature_report()?;
-            let mut polls = 0usize;
-            loop {
-                last_status = resp[1];
-                if last_status == STATUS_OK {
-                    return Ok(resp);
-                }
-                if last_status > STATUS_OK || polls >= MAX_BUSY_POLLS {
-                    break;
-                }
-                polls += 1;
-                sleep_if_nonzero(delay_ms);
-                resp = self.transport.get_feature_report()?;
-            }
-        }
-
-        if last_status < STATUS_OK {
-            Err(ProtocolError::DeviceBusyTimeout {
-                polls: MAX_BUSY_POLLS,
-                last_status,
-            })
-        } else {
-            Err(ProtocolError::CommandFailed {
-                attempts: MAX_OUTER_RETRIES,
-                status: last_status,
-            })
-        }
+        exchange_hid_with_retry(
+            &mut self.transport,
+            req,
+            delay_ms,
+            delay_ms,
+            false,
+            &sleep_if_nonzero,
+        )
     }
 
     fn exchange(&mut self, req: &[u8; REPORT_LEN]) -> Result<[u8; REPORT_LEN], ProtocolError> {
@@ -876,6 +849,61 @@ impl R6DeviceManager {
         macro_id: u16,
     ) -> Result<Vec<MacroEvent>, ProtocolError> {
         device.download_macro(macro_id)
+    }
+}
+
+/// Shared HID request/response exchange with busy-polling and outer resend retries.
+///
+/// Used by both normal configuration sessions (`accept_alt_ok = false`) and DFU
+/// bootloader sessions (`accept_alt_ok = true`, accepting both `STATUS_OK` `0xA1`
+/// and `STATUS_ALT_OK` `0x02`).
+pub fn exchange_hid_with_retry<T: HidTransport + ?Sized>(
+    transport: &mut T,
+    req: &[u8; REPORT_LEN],
+    initial_delay_ms: u64,
+    retry_delay_ms: u64,
+    accept_alt_ok: bool,
+    sleep_fn: &dyn Fn(u64),
+) -> Result<[u8; REPORT_LEN], ProtocolError> {
+    let mut last_status = 0u8;
+    for attempt in 0..MAX_OUTER_RETRIES {
+        if attempt > 0 {
+            sleep_fn(retry_delay_ms);
+        }
+        transport.send_feature_report(req)?;
+        sleep_fn(if attempt == 0 {
+            initial_delay_ms
+        } else {
+            retry_delay_ms
+        });
+
+        let mut resp = transport.get_feature_report()?;
+        let mut polls = 0usize;
+        loop {
+            last_status = resp[1];
+            let is_ok = last_status == STATUS_OK || (accept_alt_ok && last_status == STATUS_ALT_OK);
+            if is_ok {
+                return Ok(resp);
+            }
+            if last_status > STATUS_OK || polls >= MAX_BUSY_POLLS {
+                break;
+            }
+            polls += 1;
+            sleep_fn(retry_delay_ms);
+            resp = transport.get_feature_report()?;
+        }
+    }
+
+    if last_status < STATUS_OK {
+        Err(ProtocolError::DeviceBusyTimeout {
+            polls: MAX_BUSY_POLLS,
+            last_status,
+        })
+    } else {
+        Err(ProtocolError::CommandFailed {
+            attempts: MAX_OUTER_RETRIES,
+            status: last_status,
+        })
     }
 }
 

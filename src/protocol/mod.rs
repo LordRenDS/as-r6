@@ -180,6 +180,16 @@ pub trait HidTransport {
     fn get_feature_report(&mut self) -> Result<[u8; REPORT_LEN], ProtocolError>;
 }
 
+impl HidTransport for Box<dyn HidTransport> {
+    fn send_feature_report(&mut self, data: &[u8; REPORT_LEN]) -> Result<(), ProtocolError> {
+        (**self).send_feature_report(data)
+    }
+
+    fn get_feature_report(&mut self) -> Result<[u8; REPORT_LEN], ProtocolError> {
+        (**self).get_feature_report()
+    }
+}
+
 /// Real USB HID transport backed by `hidapi::HidDevice`.
 pub struct RealHidTransport {
     device: HidDevice,

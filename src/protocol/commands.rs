@@ -104,13 +104,59 @@ pub struct BatteryStatus {
 }
 
 /// 4-part firmware version (`major.minor.patch.build`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct FirmwareVersion {
     /// Raw 4-byte version tuple `[b0, b1, b2, b3]`.
     pub bytes: [u8; 4],
 }
 
 impl FirmwareVersion {
+    /// Constructs a `FirmwareVersion` from `[major, minor, patch, build]` components.
+    #[must_use]
+    pub const fn from_parts(major: u8, minor: u8, patch: u8, build: u8) -> Self {
+        Self {
+            bytes: [major, minor, patch, build],
+        }
+    }
+
+    /// Returns the major version component.
+    #[must_use]
+    pub const fn major(&self) -> u8 {
+        self.bytes[0]
+    }
+
+    /// Returns the minor version component.
+    #[must_use]
+    pub const fn minor(&self) -> u8 {
+        self.bytes[1]
+    }
+
+    /// Returns the patch version component.
+    #[must_use]
+    pub const fn patch(&self) -> u8 {
+        self.bytes[2]
+    }
+
+    /// Returns the build version component.
+    #[must_use]
+    pub const fn build(&self) -> u8 {
+        self.bytes[3]
+    }
+
+    /// Returns `true` when all four version bytes are zero (`0.0.0.0`).
+    #[must_use]
+    pub const fn is_zero(&self) -> bool {
+        matches!(self.bytes, [0, 0, 0, 0])
+    }
+
+    /// Returns `true` if `self` represents a strictly newer version than `other`.
+    #[must_use]
+    pub const fn is_newer_than(&self, other: &Self) -> bool {
+        let a = u32::from_be_bytes(self.bytes);
+        let b = u32::from_be_bytes(other.bytes);
+        a > b
+    }
+
     /// Formats the version compactly without zero-padding (e.g. `"0.0.3.1"`).
     #[must_use]
     pub fn format_short(&self) -> String {
