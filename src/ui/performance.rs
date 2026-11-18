@@ -62,8 +62,9 @@ pub fn show(
     view: &mut PerformanceViewState,
     actions: &mut UiActions,
 ) {
+    ui.add_space(4.0);
     view.sync_from_state(ctx.state);
-    let enabled = ctx.state.connection_mode != ConnectionMode::Disconnected;
+    let enabled = ctx.state.is_mouse_reachable();
 
     ui.add_enabled_ui(enabled, |ui| {
         show_dpi_card(ui, ctx.strings, ctx.state, view, actions);
@@ -298,37 +299,40 @@ fn show_sensor_and_power_card(
         ui.separator();
         ui.add_space(8.0);
 
-        ui.horizontal_wrapped(|ui| {
-            let mut motion_sync = state.motion_sync;
-            if ui.checkbox(&mut motion_sync, s.motion_sync).changed() {
-                actions.send(WorkerCommand::SetMotionSync(motion_sync));
-            }
+        ui.scope(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            egui::Grid::new("sensor_toggles_grid")
+                .num_columns(2)
+                .spacing([28.0, 10.0])
+                .show(ui, |ui| {
+                    let mut motion_sync = state.motion_sync;
+                    if ui.checkbox(&mut motion_sync, s.motion_sync).changed() {
+                        actions.send(WorkerCommand::SetMotionSync(motion_sync));
+                    }
 
-            let mut angle_snap = state.angle_snap;
-            if ui.checkbox(&mut angle_snap, s.angle_snap).changed() {
-                actions.send(WorkerCommand::SetAngleSnap(angle_snap));
-            }
+                    let mut angle_snap = state.angle_snap;
+                    if ui.checkbox(&mut angle_snap, s.angle_snap).changed() {
+                        actions.send(WorkerCommand::SetAngleSnap(angle_snap));
+                    }
+                    ui.end_row();
 
-            let mut ripple = state.ripple_control;
-            if ui.checkbox(&mut ripple, s.ripple_control).changed() {
-                actions.send(WorkerCommand::SetRippleControl(ripple));
-            }
+                    let mut ripple = state.ripple_control;
+                    if ui.checkbox(&mut ripple, s.ripple_control).changed() {
+                        actions.send(WorkerCommand::SetRippleControl(ripple));
+                    }
 
-            let mut wakeup = state.sensor_move_wakeup;
-            if ui.checkbox(&mut wakeup, s.sensor_wakeup).changed() {
-                actions.send(WorkerCommand::SetSensorMoveWakeup(wakeup));
-            }
-
-            let dongle_available = matches!(
-                state.connection_mode,
-                ConnectionMode::Wireless8K | ConnectionMode::Mock
-            );
-            let mut dongle_led = state.dongle_led;
-            ui.add_enabled_ui(dongle_available, |ui| {
-                if ui.checkbox(&mut dongle_led, s.dongle_led).changed() {
-                    actions.send(WorkerCommand::SetDongleLed(dongle_led));
-                }
-            });
+                    let dongle_available = matches!(
+                        state.connection_mode,
+                        ConnectionMode::Wireless8K | ConnectionMode::Mock
+                    );
+                    let mut dongle_led = state.dongle_led;
+                    ui.add_enabled_ui(dongle_available, |ui| {
+                        if ui.checkbox(&mut dongle_led, s.dongle_led).changed() {
+                            actions.send(WorkerCommand::SetDongleLed(dongle_led));
+                        }
+                    });
+                    ui.end_row();
+                });
         });
     });
 }

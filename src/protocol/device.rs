@@ -16,12 +16,18 @@ use super::{
     STATUS_OK, TARGET_DONGLE_MCU0, TARGET_DONGLE_RF_MCU1, TARGET_MOUSE,
 };
 
+/// Maximum quick busy-wait polls during single-attempt wake/battery probes.
+const FAST_PROBE_BUSY_POLLS: usize = 3;
+
 /// Complete configuration and telemetry snapshot for an AttackShark R6 mouse
 /// and (when wireless) its 8K receiver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MouseState {
     /// Active connection mode (`Wired`, `Wireless8K`, `Disconnected`, or `Mock`).
     pub connection_mode: ConnectionMode,
+    /// Whether the wireless mouse is currently asleep while the 8K dongle remains connected.
+    #[serde(default)]
+    pub mouse_asleep: bool,
     /// Currently selected onboard profile (`0..=3`).
     pub active_profile: u8,
     /// Mouse MCU firmware version (`dev_id = 2`).
@@ -70,11 +76,11 @@ impl Default for MouseState {
         buttons.insert(ButtonId::Middle, ButtonAction::MouseButton(3));
         buttons.insert(ButtonId::Backward, ButtonAction::MouseButton(4));
         buttons.insert(ButtonId::Forward, ButtonAction::MouseButton(5));
-        buttons.insert(ButtonId::DpiUp, ButtonAction::DpiCycleUp);
-        buttons.insert(ButtonId::DpiDown, ButtonAction::DpiCycleDown);
+        buttons.insert(ButtonId::DpiLoopUp, ButtonAction::DpiCycleUp);
 
         Self {
             connection_mode: ConnectionMode::Disconnected,
+            mouse_asleep: false,
             active_profile: 0,
             mouse_fw_version: None,
             dongle_fw_version: None,
@@ -111,11 +117,19 @@ impl Default for MouseState {
             angle_snap: false,
             motion_sync: true,
             ripple_control: false,
-            sensor_move_wakeup: true,
+            sensor_move_wakeup: false,
             tracking_mode: 0,
             dongle_led: true,
             buttons,
         }
+    }
+}
+
+impl MouseState {
+    /// Returns `true` when the mouse itself is connected and awake enough to accept commands.
+    #[must_use]
+    pub const fn is_mouse_reachable(&self) -> bool {
+        !matches!(self.connection_mode, ConnectionMode::Disconnected) && !self.mouse_asleep
     }
 }
 
@@ -221,6 +235,28 @@ impl<T: HidTransport> R6Device<T> {
         Ok(commands::parse_battery(&resp))
     }
 
+    /// Probes whether the mouse is awake using a single fast exchange without outer retries.
+    pub fn probe_mouse_awake(&mut self) -> Result<(), ProtocolError> {
+        exchange_hid_once(
+            &mut self.transport,
+            &commands::build_get_firmware_version(TARGET_MOUSE),
+            self.delay_ms,
+            &sleep_if_nonzero,
+        )?;
+        Ok(())
+    }
+
+    /// Reads mouse battery status using a single fast exchange without outer retries.
+    pub fn probe_battery_fast(&mut self) -> Result<BatteryStatus, ProtocolError> {
+        let resp = exchange_hid_once(
+            &mut self.transport,
+            &commands::build_get_battery(),
+            self.delay_ms,
+            &sleep_if_nonzero,
+        )?;
+        Ok(commands::parse_battery(&resp))
+    }
+
     /// Reads the mouse MCU firmware version (`target = 2`).
     pub fn get_mouse_fw_version(&mut self) -> Result<FirmwareVersion, ProtocolError> {
         let resp = self.exchange(&commands::build_get_firmware_version(TARGET_MOUSE))?;
@@ -321,7 +357,7 @@ impl<T: HidTransport> R6Device<T> {
     /// Reads the active DPI stage index (`0..5`) for `profile`.
     pub fn get_active_dpi_stage(&mut self, profile: u8) -> Result<u8, ProtocolError> {
         let resp = self.exchange(&commands::build_get_active_dpi_stage(profile)?)?;
-        Ok(commands::parse_active_dpi_stage(&resp))
+        commands::parse_active_dpi_stage(&resp)
     }
 
     /// Sets the active DPI stage index (`0..5`) for `profile`.
@@ -543,62 +579,113 @@ impl<T: HidTransport> R6Device<T> {
 
     /// Reads the complete `MouseState` for the currently active profile.
     ///
-    /// When `mode == ConnectionMode::Disconnected` (for example, 8K dongle plugged
-    /// in while mouse is sleeping), returns dongle-only telemetry (`dongle_fw_version`,
-    /// `dongle_rf_fw_version`, `dongle_led`) without failing on unreachable mouse commands.
+    /// When `mode == ConnectionMode::Disconnected`, returns dongle-only telemetry
+    /// (`dongle_fw_version`, `dongle_rf_fw_version`, `dongle_led`).
+    /// When `mode == ConnectionMode::Wireless8K`, reads dongle telemetry first and
+    /// performs a single fast wake probe (`probe_mouse_awake`) so a sleeping mouse
+    /// returns immediately with `mouse_asleep = true` and `battery = None`.
+    /// During full mouse hydration, non-fatal `CommandFailed` / `InvalidResponse`
+    /// errors fall back cleanly to `MouseState::default()`, while `Hid` transport
+    /// errors propagate immediately.
     pub fn read_full_state(&mut self, mode: ConnectionMode) -> Result<MouseState, ProtocolError> {
+        let defaults = MouseState::default();
+
         if mode == ConnectionMode::Disconnected {
             let dongle_fw_version = self.get_dongle_fw_version().ok();
             let dongle_rf_fw_version = self.get_dongle_rf_fw_version().ok();
             let dongle_led = self.get_dongle_led(0).unwrap_or(false);
             return Ok(MouseState {
                 connection_mode: ConnectionMode::Disconnected,
+                mouse_asleep: false,
                 dongle_fw_version,
                 dongle_rf_fw_version,
                 dongle_led,
-                ..MouseState::default()
+                ..defaults
             });
         }
 
-        let profile = self.get_active_profile()?;
-        let mouse_fw_version = Some(self.get_mouse_fw_version()?);
-        let (dongle_fw_version, dongle_rf_fw_version, dongle_led) = match mode {
-            ConnectionMode::Wireless8K => (
-                Some(self.get_dongle_fw_version()?),
-                self.get_dongle_rf_fw_version().ok(),
-                self.get_dongle_led(profile)?,
-            ),
-            ConnectionMode::Mock => (
-                self.get_dongle_fw_version().ok(),
-                self.get_dongle_rf_fw_version().ok(),
-                self.get_dongle_led(profile).unwrap_or(true),
-            ),
-            ConnectionMode::Wired | ConnectionMode::Disconnected => (None, None, false),
-        };
+        let (mut dongle_fw_version, mut dongle_rf_fw_version, mut dongle_led) =
+            if mode == ConnectionMode::Wireless8K {
+                let fw0 = resilient_read(self.get_dongle_fw_version().map(Some), None)?;
+                let fw1 = resilient_read(self.get_dongle_rf_fw_version().map(Some), None)?;
+                let led = resilient_read(self.get_dongle_led(0), true)?;
+                match self.probe_mouse_awake() {
+                    Ok(()) => (fw0, fw1, led),
+                    Err(ProtocolError::DeviceBusyTimeout { .. }) => {
+                        return Ok(MouseState {
+                            connection_mode: ConnectionMode::Wireless8K,
+                            mouse_asleep: true,
+                            dongle_fw_version: fw0,
+                            dongle_rf_fw_version: fw1,
+                            dongle_led: led,
+                            battery: None,
+                            ..defaults
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                (None, None, false)
+            };
 
-        let battery = Some(self.get_battery()?);
-        let polling_rate = self.get_polling_rate(profile)?;
-        let active_dpi_stage = self.get_active_dpi_stage(profile)?;
-        let dpi_stages = self.get_dpi_stages(profile)?;
-        let dpi_xy_independent = self.get_dpi_xy_independent(profile)?;
-        let lod = self.get_lod(profile)?;
-        let debounce_ms = self.get_debounce_time(profile)?;
-        let sleep_secs = self.get_sleep_time(profile)?;
-        let angle_snap = self.get_angle_snap(profile)?;
-        let motion_sync = self.get_motion_sync(profile)?;
-        let ripple_control = self.get_ripple_control(profile)?;
-        let sensor_move_wakeup = self.get_sensor_move_wakeup(profile)?;
-        let tracking_mode = self.get_tracking_mode(profile)?;
+        let active_profile = resilient_read(self.get_active_profile(), defaults.active_profile)?;
+        let mouse_fw_version = resilient_read(self.get_mouse_fw_version().map(Some), None)?;
+
+        match mode {
+            ConnectionMode::Wireless8K => {
+                dongle_led = resilient_read(self.get_dongle_led(active_profile), dongle_led)?;
+            }
+            ConnectionMode::Mock => {
+                dongle_fw_version = resilient_read(self.get_dongle_fw_version().map(Some), None)?;
+                dongle_rf_fw_version =
+                    resilient_read(self.get_dongle_rf_fw_version().map(Some), None)?;
+                dongle_led = resilient_read(self.get_dongle_led(active_profile), true)?;
+            }
+            ConnectionMode::Wired | ConnectionMode::Disconnected => {}
+        }
+
+        let battery = resilient_read(self.get_battery().map(Some), None)?;
+        let polling_rate =
+            resilient_read(self.get_polling_rate(active_profile), defaults.polling_rate)?;
+        let active_dpi_stage = resilient_read(
+            self.get_active_dpi_stage(active_profile),
+            defaults.active_dpi_stage,
+        )?;
+        let dpi_stages = resilient_read(self.get_dpi_stages(active_profile), defaults.dpi_stages)?;
+        let dpi_xy_independent = resilient_read(
+            self.get_dpi_xy_independent(active_profile),
+            defaults.dpi_xy_independent,
+        )?;
+        let lod = resilient_read(self.get_lod(active_profile), defaults.lod)?;
+        let debounce_ms =
+            resilient_read(self.get_debounce_time(active_profile), defaults.debounce_ms)?;
+        let sleep_secs = resilient_read(self.get_sleep_time(active_profile), defaults.sleep_secs)?;
+        let angle_snap = resilient_read(self.get_angle_snap(active_profile), defaults.angle_snap)?;
+        let motion_sync =
+            resilient_read(self.get_motion_sync(active_profile), defaults.motion_sync)?;
+        let ripple_control = resilient_read(
+            self.get_ripple_control(active_profile),
+            defaults.ripple_control,
+        )?;
+        let sensor_move_wakeup = false;
+        let tracking_mode = resilient_read(
+            self.get_tracking_mode(active_profile),
+            defaults.tracking_mode,
+        )?;
 
         let mut buttons = BTreeMap::new();
-        for button in ButtonId::ALL {
-            let action = self.get_button(profile, button)?;
+        for button in ButtonId::R6_SUPPORTED {
+            let action = resilient_read(
+                self.get_button(active_profile, button),
+                ButtonAction::Disabled,
+            )?;
             buttons.insert(button, action);
         }
 
         Ok(MouseState {
             connection_mode: mode,
-            active_profile: profile,
+            mouse_asleep: false,
+            active_profile,
             mouse_fw_version,
             dongle_fw_version,
             dongle_rf_fw_version,
@@ -631,20 +718,15 @@ impl R6DeviceManager {
     }
 
     /// Connects to the wired mouse (`0x0021`) if present, otherwise to the 8K
-    /// receiver (`0x0022`).
-    ///
-    /// When connecting via the 8K receiver, queries `GetDevicePID` (`0x8B`) to
-    /// distinguish an active wireless mouse (`ConnectionMode::Wireless8K`) from
-    /// an idle/unpaired dongle (`ConnectionMode::Disconnected`).
+    /// receiver (`0x0022`), returning `ConnectionMode::Wireless8K` directly
+    /// whenever the 8K dongle is plugged in.
     pub fn connect() -> Result<(R6Device<RealHidTransport>, ConnectionMode), ProtocolError> {
         if let Ok(wired) = RealHidTransport::open_pid(PID_R6_WIRED) {
             return Ok((R6Device::new(wired), ConnectionMode::Wired));
         }
 
         if let Ok(dongle) = RealHidTransport::open_pid(PID_R6_DONGLE_8K) {
-            let mut device = R6Device::new(dongle);
-            let mode = Self::determine_dongle_connection_mode(&mut device);
-            return Ok((device, mode));
+            return Ok((R6Device::new(dongle), ConnectionMode::Wireless8K));
         }
 
         Err(ProtocolError::DeviceNotFound)
@@ -852,6 +934,33 @@ impl R6DeviceManager {
     }
 }
 
+fn resilient_read<V>(res: Result<V, ProtocolError>, fallback: V) -> Result<V, ProtocolError> {
+    match res {
+        Ok(val) => Ok(val),
+        Err(ProtocolError::Hid(e)) => Err(ProtocolError::Hid(e)),
+        Err(_) => Ok(fallback),
+    }
+}
+
+/// Single-attempt HID request/response exchange with up to 3 quick busy checks (~90-120 ms).
+pub fn exchange_hid_once<T: HidTransport + ?Sized>(
+    transport: &mut T,
+    req: &[u8; REPORT_LEN],
+    delay_ms: u64,
+    sleep_fn: &dyn Fn(u64),
+) -> Result<[u8; REPORT_LEN], ProtocolError> {
+    exchange_hid_core(
+        transport,
+        req,
+        1,
+        FAST_PROBE_BUSY_POLLS,
+        delay_ms,
+        delay_ms,
+        false,
+        sleep_fn,
+    )
+}
+
 /// Shared HID request/response exchange with busy-polling and outer resend retries.
 ///
 /// Used by both normal configuration sessions (`accept_alt_ok = false`) and DFU
@@ -865,8 +974,31 @@ pub fn exchange_hid_with_retry<T: HidTransport + ?Sized>(
     accept_alt_ok: bool,
     sleep_fn: &dyn Fn(u64),
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
+    exchange_hid_core(
+        transport,
+        req,
+        MAX_OUTER_RETRIES,
+        MAX_BUSY_POLLS,
+        initial_delay_ms,
+        retry_delay_ms,
+        accept_alt_ok,
+        sleep_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_hid_core<T: HidTransport + ?Sized>(
+    transport: &mut T,
+    req: &[u8; REPORT_LEN],
+    max_attempts: usize,
+    max_busy_polls: usize,
+    initial_delay_ms: u64,
+    retry_delay_ms: u64,
+    accept_alt_ok: bool,
+    sleep_fn: &dyn Fn(u64),
+) -> Result<[u8; REPORT_LEN], ProtocolError> {
     let mut last_status = 0u8;
-    for attempt in 0..MAX_OUTER_RETRIES {
+    for attempt in 0..max_attempts {
         if attempt > 0 {
             sleep_fn(retry_delay_ms);
         }
@@ -885,7 +1017,7 @@ pub fn exchange_hid_with_retry<T: HidTransport + ?Sized>(
             if is_ok {
                 return Ok(resp);
             }
-            if last_status > STATUS_OK || polls >= MAX_BUSY_POLLS {
+            if last_status > STATUS_OK || polls >= max_busy_polls {
                 break;
             }
             polls += 1;
@@ -896,12 +1028,12 @@ pub fn exchange_hid_with_retry<T: HidTransport + ?Sized>(
 
     if last_status < STATUS_OK {
         Err(ProtocolError::DeviceBusyTimeout {
-            polls: MAX_BUSY_POLLS,
+            polls: max_busy_polls,
             last_status,
         })
     } else {
         Err(ProtocolError::CommandFailed {
-            attempts: MAX_OUTER_RETRIES,
+            attempts: max_attempts,
             status: last_status,
         })
     }
@@ -1078,12 +1210,15 @@ mod tests {
             let op = req[6];
             let mut resp = MockHidTransport::ok_response_for(req, &[]);
 
+            // R6 does not implement 0x91; verify read_full_state never queries it.
+            assert_ne!((cat, op), (1, 0x91));
+
             match (target, cat, op) {
                 (1, 0, 0x8B) => {
                     // GetDevicePID -> VID 0x373E, PID 0x0021
                     resp[9..13].copy_from_slice(&[0x37, 0x3E, 0x00, 0x21]);
                 }
-                (2, 0, 0x85) => resp[7] = 1, // active profile = 1
+                (2, 0, 0x85) => resp[7] = 2, // wire 2 -> active profile 1
                 (2, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 1]),
                 (0, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 0]),
                 (1, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 0]),
@@ -1091,14 +1226,22 @@ mod tests {
                     resp[7] = 0;
                     resp[8] = 88;
                 }
-                (2, 1, 0x80) => resp[8] = 16, // 1000 Hz read alias!
-                (2, 1, 0x82) => resp[8] = 2,  // active DPI stage 2
+                (2, 1, 0x80) => {
+                    assert_eq!(req[7], 2);
+                    resp[8] = 16; // 1000 Hz read alias!
+                }
+                (2, 1, 0x82) => {
+                    assert_eq!(req[7], 2);
+                    resp[8] = 2; // wire 2 -> active DPI stage 1
+                }
                 (2, 1, 0x81) => {
+                    assert_eq!(req[7], 2);
                     resp[8] = 2; // 2 stages
                     resp[9..13].copy_from_slice(&[0x01, 0x90, 0x01, 0x90]); // 400/400
                     resp[13..17].copy_from_slice(&[0x06, 0x40, 0x06, 0x40]); // 1600/1600
                 }
                 (2, 2, 0x81) => {
+                    assert_eq!(req[7], 2);
                     resp[8..11].copy_from_slice(&[0xFF, 0x00, 0x00]);
                     resp[11..14].copy_from_slice(&[0x00, 0xFF, 0x00]);
                 }
@@ -1109,7 +1252,6 @@ mod tests {
                 (2, 1, 0x84) => resp[8] = 1,
                 (2, 1, 0x89) => resp[8] = 1,
                 (2, 1, 0x8A) => resp[8] = 0,
-                (2, 1, 0x91) => resp[8] = 1,
                 (2, 1, 0x93) => resp[8] = 2,
                 (0, 2, 0x84) => resp[8] = 1,
                 (2, 3, 0x80) => {
@@ -1138,7 +1280,11 @@ mod tests {
         assert_eq!(mode, ConnectionMode::Wireless8K);
 
         let mut state = R6DeviceManager::load_state(&mut dev, mode).unwrap();
+        assert!(!state.mouse_asleep);
+        assert!(state.is_mouse_reachable());
         assert_eq!(state.active_profile, 1);
+        assert_eq!(state.active_dpi_stage, 1);
+        assert!(!state.sensor_move_wakeup);
         assert_eq!(
             state.mouse_fw_version.unwrap().format_padded(),
             "00.00.03.01"
@@ -1164,9 +1310,158 @@ mod tests {
                 loops: 2
             })
         );
+        assert_eq!(state.buttons.len(), ButtonId::R6_SUPPORTED.len());
 
         R6DeviceManager::apply_polling_rate(&mut dev, &mut state, PollingRate::Hz8000).unwrap();
         assert_eq!(state.polling_rate, PollingRate::Hz8000);
+    }
+
+    #[test]
+    fn fast_probe_returns_busy_timeout_or_command_failed_in_one_attempt() {
+        let mut busy_transport = MockHidTransport::new();
+        for _ in 0..=FAST_PROBE_BUSY_POLLS {
+            busy_transport.push_response(MockHidTransport::status_response(0x02));
+        }
+        let mut busy_dev = R6Device::with_delay_ms(busy_transport, 0);
+        let err = busy_dev.probe_mouse_awake().unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::DeviceBusyTimeout {
+                polls: FAST_PROBE_BUSY_POLLS,
+                last_status: 0x02
+            }
+        ));
+        assert_eq!(busy_dev.transport().sent_reports().len(), 1);
+
+        let mut fail_transport = MockHidTransport::new();
+        fail_transport.push_response(MockHidTransport::status_response(0xA3));
+        let mut fail_dev = R6Device::with_delay_ms(fail_transport, 0);
+        let err = fail_dev.probe_battery_fast().unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::CommandFailed {
+                attempts: 1,
+                status: 0xA3
+            }
+        ));
+        assert_eq!(fail_dev.transport().sent_reports().len(), 1);
+    }
+
+    #[test]
+    fn wireless_8k_sleeping_mouse_detected_fast_with_dongle_telemetry() {
+        let transport = MockHidTransport::with_handler(|req| {
+            let target = req[3];
+            let cat = req[5];
+            let op = req[6];
+            match (target, cat, op) {
+                (0, 0, 0x81) => {
+                    let mut resp = MockHidTransport::ok_response_for(req, &[]);
+                    resp[7..11].copy_from_slice(&[0, 0, 3, 0]);
+                    vec![Ok(resp.to_vec())]
+                }
+                (1, 0, 0x81) => {
+                    let mut resp = MockHidTransport::ok_response_for(req, &[]);
+                    resp[7..11].copy_from_slice(&[0, 0, 3, 2]);
+                    vec![Ok(resp.to_vec())]
+                }
+                (0, 2, 0x84) => {
+                    let mut resp = MockHidTransport::ok_response_for(req, &[]);
+                    resp[8] = 0;
+                    vec![Ok(resp.to_vec())]
+                }
+                (2, 0, 0x81) => (0..4)
+                    .map(|_| Ok(MockHidTransport::status_response(0x00).to_vec()))
+                    .collect(),
+                _ => panic!("unexpected command while mouse sleeping: target={target}, cat={cat}, op={op:#04X}"),
+            }
+        });
+
+        let mut dev = R6Device::with_delay_ms(transport, 0);
+        let state = dev.read_full_state(ConnectionMode::Wireless8K).unwrap();
+        assert_eq!(state.connection_mode, ConnectionMode::Wireless8K);
+        assert!(state.mouse_asleep);
+        assert!(!state.is_mouse_reachable());
+        assert_eq!(
+            state.dongle_fw_version,
+            Some(FirmwareVersion::from_parts(0, 0, 3, 0))
+        );
+        assert_eq!(
+            state.dongle_rf_fw_version,
+            Some(FirmwareVersion::from_parts(0, 0, 3, 2))
+        );
+        assert!(!state.dongle_led);
+        assert!(state.battery.is_none());
+        // 3 dongle queries + 1 single-attempt wake probe = 4 packets total.
+        assert_eq!(dev.transport().sent_reports().len(), 4);
+    }
+
+    #[test]
+    fn read_full_state_tolerates_0xa3_errors_and_propagates_hid_errors() {
+        let defaults = MouseState::default();
+
+        let tolerant_transport = MockHidTransport::with_handler(|req| {
+            let target = req[3];
+            let cat = req[5];
+            let op = req[6];
+            if (target, cat, op) == (2, 1, 0x80)
+                || (target, cat, op) == (2, 1, 0x88)
+                || ((target, cat, op) == (2, 3, 0x80) && req[8] == ButtonId::DpiLoopUp.as_u8())
+            {
+                return vec![Ok(MockHidTransport::status_response(0xA3).to_vec())];
+            }
+            let mut resp = MockHidTransport::ok_response_for(req, &[]);
+            match (target, cat, op) {
+                (2, 0, 0x85) => resp[7] = 1,
+                (2, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 1]),
+                (2, 0, 0x83) => resp[8] = 65,
+                (2, 1, 0x82) => resp[8] = 1,
+                (2, 1, 0x81) => {
+                    resp[8] = 1;
+                    resp[9..13].copy_from_slice(&[0x03, 0x20, 0x03, 0x20]);
+                }
+                (2, 3, 0x80) => {
+                    resp[10] = 1;
+                    resp[11] = 1;
+                    resp[12] = req[8];
+                }
+                _ => {}
+            }
+            vec![Ok(resp.to_vec())]
+        });
+
+        let mut dev = R6Device::with_delay_ms(tolerant_transport, 0);
+        let state = dev.read_full_state(ConnectionMode::Wired).unwrap();
+        assert_eq!(state.connection_mode, ConnectionMode::Wired);
+        assert!(!state.mouse_asleep);
+        assert!(state.is_mouse_reachable());
+        assert_eq!(state.polling_rate, defaults.polling_rate);
+        assert_eq!(state.lod, defaults.lod);
+        assert!(!state.sensor_move_wakeup);
+        assert_eq!(
+            state.buttons.get(&ButtonId::DpiLoopUp),
+            Some(&ButtonAction::Disabled)
+        );
+        assert_eq!(
+            state.buttons.get(&ButtonId::Left),
+            Some(&ButtonAction::MouseButton(1))
+        );
+
+        let hid_fail_transport = MockHidTransport::with_handler(|req| {
+            if req[3] == 2 && req[5] == 1 && req[6] == 0x80 {
+                return vec![Err(ProtocolError::Hid(hidapi::HidError::HidApiError {
+                    message: "device unplugged".to_owned(),
+                }))];
+            }
+            let mut resp = MockHidTransport::ok_response_for(req, &[]);
+            if (req[3], req[5], req[6]) == (2, 0, 0x85) {
+                resp[7] = 1;
+            }
+            vec![Ok(resp.to_vec())]
+        });
+
+        let mut fail_dev = R6Device::with_delay_ms(hid_fail_transport, 0);
+        let err = fail_dev.read_full_state(ConnectionMode::Wired).unwrap_err();
+        assert!(matches!(err, ProtocolError::Hid(_)));
     }
 
     #[test]

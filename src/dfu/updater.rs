@@ -331,7 +331,7 @@ where
         100.0,
         format!("Exiting bootloader on MCU {dev_id}"),
     );
-    transport.send_feature_report(&build_exit_bl(dev_id))?;
+    send_reboot_feature_report(transport, &build_exit_bl(dev_id))?;
 
     Ok(())
 }
@@ -370,8 +370,9 @@ where
         );
         {
             let mut app_transport = opener.open_pid(PID_R6_WIRED)?;
-            app_transport.send_feature_report(&build_enter_bl(0))?;
+            send_reboot_feature_report(&mut *app_transport, &build_enter_bl(0))?;
         }
+        opener.sleep(timing.bootloader_poll_ms);
 
         emit_progress(
             &mut progress_cb,
@@ -484,8 +485,9 @@ where
         );
         {
             let mut app_transport = opener.open_pid(PID_R6_DONGLE_8K)?;
-            app_transport.send_feature_report(&build_enter_bl(TARGET_DONGLE_MCU0))?;
+            send_reboot_feature_report(&mut *app_transport, &build_enter_bl(TARGET_DONGLE_MCU0))?;
         }
+        opener.sleep(mcu0_timing.bootloader_poll_ms);
 
         emit_progress(
             &mut progress_cb,
@@ -554,8 +556,9 @@ where
             0.0,
             "Sending enter_bl(1) for 820 RF MCU1".to_owned(),
         );
-        app0_transport.send_feature_report(&build_enter_bl(TARGET_DONGLE_RF_MCU1))?;
+        send_reboot_feature_report(&mut *app0_transport, &build_enter_bl(TARGET_DONGLE_RF_MCU1))?;
         drop(app0_transport);
+        opener.sleep(mcu1_timing.bootloader_poll_ms);
 
         emit_progress(
             &mut progress_cb,
@@ -640,6 +643,21 @@ where
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Sends a bootloader transition packet (`enter_bl` or `exit_bl`).
+///
+/// Windows `HidD_SetFeature` frequently reports `ERROR_GEN_FAILURE` (`0x1F`)
+/// when the target MCU immediately resets USB mid-transfer; treat `Hid` errors
+/// as an expected reboot disconnect while propagating non-`Hid` errors.
+fn send_reboot_feature_report(
+    transport: &mut dyn HidTransport,
+    pkt: &[u8; REPORT_LEN],
+) -> Result<(), DfuError> {
+    match transport.send_feature_report(pkt) {
+        Ok(()) | Err(ProtocolError::Hid(_)) => Ok(()),
+        Err(err) => Err(DfuError::Protocol(err)),
+    }
+}
 
 fn emit_progress<F>(
     progress_cb: &mut F,
@@ -849,6 +867,7 @@ mod tests {
         chunk_wrong_cat_polls: usize,
         ignore_enter_bl: bool,
         ignore_exit_bl: bool,
+        fail_reboot_reports_with_hid_error: bool,
         use_alt_status_02: bool,
         mouse_app_uses_target_02: bool,
         reopen_dongle_as_bl_on_mcu1: bool,
@@ -872,6 +891,7 @@ mod tests {
                 chunk_wrong_cat_polls: 0,
                 ignore_enter_bl: false,
                 ignore_exit_bl: false,
+                fail_reboot_reports_with_hid_error: false,
                 use_alt_status_02: false,
                 mouse_app_uses_target_02: false,
                 reopen_dongle_as_bl_on_mcu1: false,
@@ -895,6 +915,7 @@ mod tests {
                 chunk_wrong_cat_polls: 0,
                 ignore_enter_bl: false,
                 ignore_exit_bl: false,
+                fail_reboot_reports_with_hid_error: false,
                 use_alt_status_02: false,
                 mouse_app_uses_target_02: false,
                 reopen_dongle_as_bl_on_mcu1: false,
@@ -946,6 +967,11 @@ mod tests {
                     }
                     _ => {}
                 }
+                if hw.fail_reboot_reports_with_hid_error {
+                    return Err(ProtocolError::Hid(hidapi::HidError::HidApiError {
+                        message: "HidD_SetFeature: (0x0000001F)".to_owned(),
+                    }));
+                }
                 return Ok(());
             }
 
@@ -959,6 +985,11 @@ mod tests {
                     PID_R6_MOUSE_BL => hw.current_pid = Some(PID_R6_WIRED),
                     PID_R6_DONGLE_BL | PID_R6_DONGLE_8K => hw.current_pid = Some(PID_R6_DONGLE_8K),
                     _ => {}
+                }
+                if hw.fail_reboot_reports_with_hid_error {
+                    return Err(ProtocolError::Hid(hidapi::HidError::HidApiError {
+                        message: "HidD_SetFeature: (0x0000001F)".to_owned(),
+                    }));
                 }
                 return Ok(());
             }
@@ -1347,5 +1378,41 @@ mod tests {
                 PID_R6_DONGLE_8K,
             ]
         );
+    }
+
+    #[test]
+    fn enter_and_exit_bl_tolerate_usb_reset_hid_error_for_mouse_and_receiver() {
+        let tiny = ParsedFirmwareImage {
+            start_addr: 0x0002_7000,
+            raw_data: vec![0x5A; 32],
+        };
+        let timing = DfuTiming {
+            bootloader_poll_ms: 17,
+            ..DfuTiming::instant()
+        };
+
+        let mut mouse_hw = MockDfuHardware::new_mouse();
+        mouse_hw.fail_reboot_reports_with_hid_error = true;
+        let mut mouse_opener = MockHidOpener::new(mouse_hw);
+        let mouse_ver = update_mouse(&mut mouse_opener, &tiny, timing, |_| {}).unwrap();
+        assert_eq!(mouse_ver, FirmwareVersion::from_parts(0, 0, 3, 1));
+        assert!(mouse_opener.hw.lock().unwrap().slept_ms.contains(&17));
+
+        let mut rx_hw = MockDfuHardware::new_receiver_8k();
+        rx_hw.fail_reboot_reports_with_hid_error = true;
+        let mut rx_opener = MockHidOpener::new(rx_hw);
+        let (v0, v1) =
+            update_receiver_8k(&mut rx_opener, &tiny, &tiny, timing, timing, |_| {}).unwrap();
+        assert_eq!(v0, FirmwareVersion::from_parts(0, 0, 3, 0));
+        assert_eq!(v1, FirmwareVersion::from_parts(0, 0, 3, 0));
+        let rx_sleeps = rx_opener
+            .hw
+            .lock()
+            .unwrap()
+            .slept_ms
+            .iter()
+            .filter(|&&ms| ms == 17)
+            .count();
+        assert!(rx_sleeps >= 2);
     }
 }

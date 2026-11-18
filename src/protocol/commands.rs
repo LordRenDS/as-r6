@@ -398,6 +398,16 @@ impl ButtonId {
         Self::Forward,
     ];
 
+    /// The 6 physical buttons present on the AttackShark R6 mouse.
+    pub const R6_SUPPORTED: [Self; 6] = [
+        Self::Left,
+        Self::Right,
+        Self::Middle,
+        Self::Backward,
+        Self::Forward,
+        Self::DpiLoopUp,
+    ];
+
     /// Returns the wire-protocol button ID byte.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
@@ -618,6 +628,11 @@ pub fn validate_profile(profile: u8) -> Result<u8, ProtocolError> {
     }
 }
 
+/// Validates a 0-based profile (`0..=3`) and encodes it to the 1-based wire value (`1..=4`).
+fn wire_profile(profile: u8) -> Result<u8, ProtocolError> {
+    validate_profile(profile).map(|p| p + 1)
+}
+
 /// Core 65-byte HID packet framer.
 ///
 /// Layout:
@@ -752,25 +767,21 @@ pub fn build_get_profile() -> [u8; REPORT_LEN] {
     )
 }
 
-/// Parses active profile index (`0..=3`) from `resp[7]`.
+/// Parses active profile index (`0..=3`) from 1-based wire value (`1..=4` or `0`) at `resp[7]`.
 pub fn parse_profile(resp: &[u8; REPORT_LEN]) -> Result<u8, ProtocolError> {
-    let profile = resp[7];
-    if profile < MAX_PROFILES {
-        Ok(profile)
-    } else {
-        Err(ProtocolError::InvalidResponse {
+    match resp[7] {
+        0 => Ok(0),
+        1..=MAX_PROFILES => Ok(resp[7] - 1),
+        other => Err(ProtocolError::InvalidResponse {
             context: "profile",
-            detail: format!(
-                "profile index {profile} out of range 0..={}",
-                MAX_PROFILES - 1
-            ),
-        })
+            detail: format!("profile wire index {other} out of range 0..={MAX_PROFILES}"),
+        }),
     }
 }
 
-/// Builds a `SET_PROFILE` request (`buf[3]=2, buf[4]=1, buf[5]=0, buf[6]=0x05, buf[7]=profile`).
+/// Builds a `SET_PROFILE` request (`buf[3]=2, buf[4]=1, buf[5]=0, buf[6]=0x05, buf[7]=profile+1`).
 pub fn build_set_profile(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_packet(
         TARGET_MOUSE,
         1,
@@ -780,9 +791,9 @@ pub fn build_set_profile(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError>
     ))
 }
 
-/// Builds a `RESET_PROFILE` request (`buf[3]=2, buf[4]=1, buf[5]=0, buf[6]=0x0D, buf[7]=profile`).
+/// Builds a `RESET_PROFILE` request (`buf[3]=2, buf[4]=1, buf[5]=0, buf[6]=0x0D, buf[7]=profile+1`).
 pub fn build_reset_profile(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_packet(
         TARGET_MOUSE,
         1,
@@ -804,9 +815,9 @@ pub fn build_factory_reset() -> [u8; REPORT_LEN] {
     )
 }
 
-/// Builds a `GET_SLEEP_TIME` request (`buf[3]=2, buf[4]=3, buf[5]=0, buf[6]=0x87, buf[7]=profile`).
+/// Builds a `GET_SLEEP_TIME` request (`buf[3]=2, buf[4]=3, buf[5]=0, buf[6]=0x87, buf[7]=profile+1`).
 pub fn build_get_sleep_time(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_packet(
         TARGET_MOUSE,
         3,
@@ -822,9 +833,9 @@ pub const fn parse_sleep_time(resp: &[u8; REPORT_LEN]) -> u16 {
     u16::from_be_bytes([resp[8], resp[9]])
 }
 
-/// Builds a `SET_SLEEP_TIME` request (`buf[3]=2, buf[4]=3, buf[5]=0, buf[6]=0x07, buf[7]=profile, buf[8..10]=secs`).
+/// Builds a `SET_SLEEP_TIME` request (`buf[3]=2, buf[4]=3, buf[5]=0, buf[6]=0x07, buf[7]=profile+1, buf[8..10]=secs`).
 pub fn build_set_sleep_time(profile: u8, secs: u16) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     let [hi, lo] = secs.to_be_bytes();
     Ok(build_packet(
         TARGET_MOUSE,
@@ -837,7 +848,7 @@ pub fn build_set_sleep_time(profile: u8, secs: u16) -> Result<[u8; REPORT_LEN], 
 
 /// Builds a `GET_DEBOUNCE_TIME` request.
 pub fn build_get_debounce_time(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_SYSTEM,
@@ -848,7 +859,7 @@ pub fn build_get_debounce_time(profile: u8) -> Result<[u8; REPORT_LEN], Protocol
 
 /// Builds a `SET_DEBOUNCE_TIME` request (`ms` in milliseconds).
 pub fn build_set_debounce_time(profile: u8, ms: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_MOUSE,
         CAT_SYSTEM,
@@ -894,7 +905,7 @@ pub const fn parse_pair_status(resp: &[u8; REPORT_LEN]) -> u8 {
 
 /// Builds a `GET_POLLING_RATE` request.
 pub fn build_get_polling_rate(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -908,7 +919,7 @@ pub fn build_set_polling_rate(
     profile: u8,
     rate: PollingRate,
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -925,7 +936,7 @@ pub fn parse_polling_rate(resp: &[u8; REPORT_LEN]) -> Result<PollingRate, Protoc
 
 /// Builds a `GET_ACTIVE_DPI_STAGE` request.
 pub fn build_get_active_dpi_stage(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -934,12 +945,12 @@ pub fn build_get_active_dpi_stage(profile: u8) -> Result<[u8; REPORT_LEN], Proto
     ))
 }
 
-/// Builds a `SET_ACTIVE_DPI_STAGE` request (`stage` in `0..MAX_DPI_STAGES`).
+/// Builds a `SET_ACTIVE_DPI_STAGE` request (`stage` in `0..MAX_DPI_STAGES`, wire-encoded as `stage + 1`).
 pub fn build_set_active_dpi_stage(
     profile: u8,
     stage: u8,
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     if usize::from(stage) >= MAX_DPI_STAGES {
         return Err(ProtocolError::InvalidArgument(format!(
             "DPI stage index must be 0..{}, got {stage}",
@@ -951,19 +962,28 @@ pub fn build_set_active_dpi_stage(
         CAT_PERFORMANCE,
         OP_PERF_ACTIVE_DPI,
         p,
-        stage,
+        stage + 1,
     ))
 }
 
-/// Parses the active DPI stage index from `resp[8]`.
-#[must_use]
-pub const fn parse_active_dpi_stage(resp: &[u8; REPORT_LEN]) -> u8 {
-    resp[8]
+/// Parses the active DPI stage index (`0..MAX_DPI_STAGES`) from 1-based wire value (`1..=6` or `0`) at `resp[8]`.
+pub fn parse_active_dpi_stage(resp: &[u8; REPORT_LEN]) -> Result<u8, ProtocolError> {
+    const MAX_STAGE_WIRE: u8 = MAX_DPI_STAGES as u8;
+    match resp[8] {
+        0 => Ok(0),
+        1..=MAX_STAGE_WIRE => Ok(resp[8] - 1),
+        other => Err(ProtocolError::InvalidResponse {
+            context: "active_dpi_stage",
+            detail: format!(
+                "active DPI stage wire index {other} out of range 0..={MAX_STAGE_WIRE}"
+            ),
+        }),
+    }
 }
 
-/// Builds a `GET_DPI_STAGES` request (`buf[3]=2, buf[4]=10, buf[5]=1, buf[6]=0x81, buf[7]=profile, buf[8]=6`).
+/// Builds a `GET_DPI_STAGES` request (`buf[3]=2, buf[4]=10, buf[5]=1, buf[6]=0x81, buf[7]=profile+1, buf[8]=6`).
 pub fn build_get_dpi_stages(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_packet(
         TARGET_MOUSE,
         10,
@@ -987,12 +1007,12 @@ pub fn parse_dpi_stages(resp: &[u8; REPORT_LEN]) -> Vec<(u16, u16)> {
     out
 }
 
-/// Builds a `SET_DPI_STAGES` request (`buf[4] = stages.len()*4 + 2`).
+/// Builds a `SET_DPI_STAGES` request (`buf[4] = 26 = 2 + MAX_DPI_STAGES * 4`, zero-padded).
 pub fn build_set_dpi_stages(
     profile: u8,
     stages: &[DpiStage],
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     if stages.is_empty() || stages.len() > MAX_DPI_STAGES {
         return Err(ProtocolError::InvalidArgument(format!(
             "DPI stages count must be 1..={MAX_DPI_STAGES}, got {}",
@@ -1010,16 +1030,16 @@ pub fn build_set_dpi_stages(
 
     Ok(build_packet(
         TARGET_MOUSE,
-        payload.len() as u8,
+        (2 + MAX_DPI_STAGES * 4) as u8,
         CAT_PERFORMANCE,
         OP_PERF_DPI_STAGES,
         &payload,
     ))
 }
 
-/// Builds a `GET_DPI_COLORS` request (`buf[3]=2, buf[4]=19, buf[5]=2, buf[6]=0x81, buf[7]=profile`).
+/// Builds a `GET_DPI_COLORS` request (`buf[3]=2, buf[4]=19, buf[5]=2, buf[6]=0x81, buf[7]=profile+1`).
 pub fn build_get_dpi_colors(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_packet(
         TARGET_MOUSE,
         19,
@@ -1040,12 +1060,12 @@ pub fn parse_dpi_colors(resp: &[u8; REPORT_LEN]) -> [[u8; 3]; MAX_DPI_STAGES] {
     colors
 }
 
-/// Builds a `SET_DPI_COLORS` request (`buf[3]=2, buf[4]=19, buf[5]=2, buf[6]=0x01, buf[7]=profile`).
+/// Builds a `SET_DPI_COLORS` request (`buf[3]=2, buf[4]=19, buf[5]=2, buf[6]=0x01, buf[7]=profile+1`).
 pub fn build_set_dpi_colors(
     profile: u8,
     colors: &[[u8; 3]],
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     if colors.len() > MAX_DPI_STAGES {
         return Err(ProtocolError::InvalidArgument(format!(
             "DPI colors count must be <= {MAX_DPI_STAGES}, got {}",
@@ -1069,7 +1089,7 @@ pub fn build_set_dpi_colors(
 
 /// Builds a `GET_DPI_XY_INDEPENDENT` request (`op = 0x8D`).
 pub fn build_get_dpi_xy_independent(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1083,7 +1103,7 @@ pub fn build_set_dpi_xy_independent(
     profile: u8,
     enabled: bool,
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1095,7 +1115,7 @@ pub fn build_set_dpi_xy_independent(
 
 /// Builds a `GET_LOD` request (`op = 0x88`).
 pub fn build_get_lod(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1106,7 +1126,7 @@ pub fn build_get_lod(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
 
 /// Builds a `SET_LOD` request (`op = 0x08`).
 pub fn build_set_lod(profile: u8, lod: Lod) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1123,7 +1143,7 @@ pub fn parse_lod(resp: &[u8; REPORT_LEN]) -> Result<Lod, ProtocolError> {
 
 /// Builds a `GET_ANGLE_SNAP` request (`op = 0x84`).
 pub fn build_get_angle_snap(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1134,7 +1154,7 @@ pub fn build_get_angle_snap(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolErr
 
 /// Builds a `SET_ANGLE_SNAP` request (`op = 0x04`).
 pub fn build_set_angle_snap(profile: u8, enabled: bool) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1146,7 +1166,7 @@ pub fn build_set_angle_snap(profile: u8, enabled: bool) -> Result<[u8; REPORT_LE
 
 /// Builds a `GET_MOTION_SYNC` request (`op = 0x89`).
 pub fn build_get_motion_sync(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1160,7 +1180,7 @@ pub fn build_set_motion_sync(
     profile: u8,
     enabled: bool,
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1172,7 +1192,7 @@ pub fn build_set_motion_sync(
 
 /// Builds a `GET_RIPPLE_CONTROL` request (`op = 0x8A`).
 pub fn build_get_ripple_control(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1186,7 +1206,7 @@ pub fn build_set_ripple_control(
     profile: u8,
     enabled: bool,
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1198,7 +1218,7 @@ pub fn build_set_ripple_control(
 
 /// Builds a `GET_SENSOR_MOVE_WAKEUP` request (`op = 0x91`).
 pub fn build_get_sensor_move_wakeup(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1212,7 +1232,7 @@ pub fn build_set_sensor_move_wakeup(
     profile: u8,
     enabled: bool,
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1224,7 +1244,7 @@ pub fn build_set_sensor_move_wakeup(
 
 /// Builds a `GET_TRACKING_MODE` request (`op = 0x93`).
 pub fn build_get_tracking_mode(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1235,7 +1255,7 @@ pub fn build_get_tracking_mode(profile: u8) -> Result<[u8; REPORT_LEN], Protocol
 
 /// Builds a `SET_TRACKING_MODE` request (`op = 0x13`).
 pub fn build_set_tracking_mode(profile: u8, mode: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_MOUSE,
         CAT_PERFORMANCE,
@@ -1247,7 +1267,7 @@ pub fn build_set_tracking_mode(profile: u8, mode: u8) -> Result<[u8; REPORT_LEN]
 
 /// Builds a `GET_DONGLE_LED` request (`target=0, cat=2, op=0x84`).
 pub fn build_get_dongle_led(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_get(
         TARGET_DONGLE_MCU0,
         CAT_LIGHTING,
@@ -1258,7 +1278,7 @@ pub fn build_get_dongle_led(profile: u8) -> Result<[u8; REPORT_LEN], ProtocolErr
 
 /// Builds a `SET_DONGLE_LED` request (`target=0, cat=2, op=0x04`).
 pub fn build_set_dongle_led(profile: u8, enabled: bool) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_profile_set_u8(
         TARGET_DONGLE_MCU0,
         CAT_LIGHTING,
@@ -1272,15 +1292,15 @@ pub fn build_set_dongle_led(profile: u8, enabled: bool) -> Result<[u8; REPORT_LE
 // Buttons
 // ---------------------------------------------------------------------------
 
-/// Builds a `GET_BUTTON` request (`buf[3]=2, buf[4]=5, buf[5]=3, buf[6]=0x80`).
+/// Builds a `GET_BUTTON` request (`buf[3]=2, buf[4]=15, buf[5]=3, buf[6]=0x80`).
 pub fn build_get_button(profile: u8, button: ButtonId) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     Ok(build_packet(
         TARGET_MOUSE,
-        5,
+        15,
         CAT_BUTTONS,
         OP_BTN_MAPPING | OP_GET_FLAG,
-        &[p, button.as_u8(), 0, 0, 0],
+        &[p, button.as_u8(), 0, 0xFF, 10],
     ))
 }
 
@@ -1290,7 +1310,7 @@ pub fn build_set_button(
     button: ButtonId,
     action: &ButtonAction,
 ) -> Result<[u8; REPORT_LEN], ProtocolError> {
-    let p = validate_profile(profile)?;
+    let p = wire_profile(profile)?;
     let (func_id, data) = action.to_wire();
     let max_data = REPORT_LEN - 12;
     if data.len() > max_data {
@@ -1320,6 +1340,9 @@ pub fn build_set_button(
 /// Parses a `GET_BUTTON` response (`func_id = resp[10], len = resp[11], data = resp[12..12+len]`).
 pub fn parse_button_action(resp: &[u8; REPORT_LEN]) -> Result<ButtonAction, ProtocolError> {
     let func_id = resp[10];
+    if func_id == 0xFF {
+        return Ok(ButtonAction::Disabled);
+    }
     let len = usize::from(resp[11]);
     let end = 12 + len;
     if end > REPORT_LEN {
@@ -1680,13 +1703,23 @@ mod tests {
         let set_p = build_set_profile(2).unwrap();
         assert_eq!(
             (set_p[3], set_p[4], set_p[5], set_p[6], set_p[7]),
-            (2, 1, 0, 0x05, 2)
+            (2, 1, 0, 0x05, 3)
         );
+        assert_eq!(parse_profile(&set_p).unwrap(), 2);
+
+        let mut zero_p = [0u8; REPORT_LEN];
+        assert_eq!(parse_profile(&zero_p).unwrap(), 0);
+        zero_p[7] = 1;
+        assert_eq!(parse_profile(&zero_p).unwrap(), 0);
+        zero_p[7] = 4;
+        assert_eq!(parse_profile(&zero_p).unwrap(), 3);
+        zero_p[7] = 5;
+        assert!(parse_profile(&zero_p).is_err());
 
         let reset_p = build_reset_profile(1).unwrap();
         assert_eq!(
             (reset_p[3], reset_p[4], reset_p[5], reset_p[6], reset_p[7]),
-            (2, 1, 0, 0x0D, 1)
+            (2, 1, 0, 0x0D, 2)
         );
 
         let factory = build_factory_reset();
@@ -1720,15 +1753,43 @@ mod tests {
 
         let pkt = build_set_dpi_stages(1, &stages).unwrap();
         assert_eq!(pkt[3], 2);
-        assert_eq!(pkt[4], 14); // 3 * 4 + 2
+        assert_eq!(pkt[4], 26); // 2 + MAX_DPI_STAGES * 4
         assert_eq!(pkt[5], 1);
         assert_eq!(pkt[6], 0x01);
-        assert_eq!(pkt[7], 1);
+        assert_eq!(pkt[7], 2); // profile 1 -> wire 2
         assert_eq!(pkt[8], 3);
+        assert_eq!(pkt[21..33], [0u8; 12]);
 
         // Simulate GET response echoing pkt[8..21] back at resp[8..21].
         let parsed = parse_dpi_stages(&pkt);
         assert_eq!(parsed, vec![(400, 400), (800, 1200), (30000, 30000)]);
+
+        let get_stages = build_get_dpi_stages(3).unwrap();
+        assert_eq!((get_stages[7], get_stages[8]), (4, 6));
+
+        let active_get = build_get_active_dpi_stage(1).unwrap();
+        assert_eq!((active_get[5], active_get[6], active_get[7]), (1, 0x82, 2));
+
+        let active_set_0 = build_set_active_dpi_stage(1, 0).unwrap();
+        assert_eq!(
+            (
+                active_set_0[5],
+                active_set_0[6],
+                active_set_0[7],
+                active_set_0[8]
+            ),
+            (1, 0x02, 2, 1)
+        );
+        assert_eq!(parse_active_dpi_stage(&active_set_0).unwrap(), 0);
+
+        let active_set_5 = build_set_active_dpi_stage(3, 5).unwrap();
+        assert_eq!((active_set_5[7], active_set_5[8]), (4, 6));
+        assert_eq!(parse_active_dpi_stage(&active_set_5).unwrap(), 5);
+
+        let mut active_resp = [0u8; REPORT_LEN];
+        assert_eq!(parse_active_dpi_stage(&active_resp).unwrap(), 0);
+        active_resp[8] = 7;
+        assert!(parse_active_dpi_stage(&active_resp).is_err());
 
         let colors: Vec<[u8; 3]> = stages.iter().map(|s| s.color).collect();
         let color_pkt = build_set_dpi_colors(1, &colors).unwrap();
@@ -1740,7 +1801,7 @@ mod tests {
                 color_pkt[6],
                 color_pkt[7]
             ),
-            (2, 19, 2, 0x01, 1)
+            (2, 19, 2, 0x01, 2)
         );
         let parsed_colors = parse_dpi_colors(&color_pkt);
         assert_eq!(parsed_colors[0], [255, 0, 0]);
@@ -1762,32 +1823,77 @@ mod tests {
                 sleep_set[8],
                 sleep_set[9]
             ),
-            (2, 3, 0, 0x07, 0, 0xFF, 0xFF)
+            (2, 3, 0, 0x07, 1, 0xFF, 0xFF)
         );
         assert_eq!(parse_sleep_time(&sleep_set), 0xFFFF);
+
+        let sleep_get = build_get_sleep_time(2).unwrap();
+        assert_eq!((sleep_get[6], sleep_get[7]), (0x87, 3));
+
+        let debounce_set = build_set_debounce_time(3, 6).unwrap();
+        assert_eq!(
+            (debounce_set[6], debounce_set[7], debounce_set[8]),
+            (0x08, 4, 6)
+        );
 
         let lod_set = build_set_lod(0, Lod::Mm0_7).unwrap();
         assert_eq!(
             (lod_set[3], lod_set[4], lod_set[5], lod_set[6], lod_set[7], lod_set[8]),
-            (2, 2, 1, 0x08, 0, 0x87)
+            (2, 2, 1, 0x08, 1, 0x87)
         );
         assert_eq!(parse_lod(&lod_set).unwrap(), Lod::Mm0_7);
 
         let led_set = build_set_dongle_led(2, true).unwrap();
         assert_eq!(
             (led_set[3], led_set[4], led_set[5], led_set[6], led_set[7], led_set[8]),
-            (0, 2, 2, 0x04, 2, 1)
+            (0, 2, 2, 0x04, 3, 1)
         );
         assert!(parse_profile_bool(&led_set));
 
         let wake = build_set_sensor_move_wakeup(0, true).unwrap();
-        assert_eq!((wake[5], wake[6], wake[8]), (1, 0x11, 1));
+        assert_eq!((wake[5], wake[6], wake[7], wake[8]), (1, 0x11, 1, 1));
         let track = build_set_tracking_mode(0, 2).unwrap();
-        assert_eq!((track[5], track[6], track[8]), (1, 0x13, 2));
+        assert_eq!((track[5], track[6], track[7], track[8]), (1, 0x13, 1, 2));
     }
 
     #[test]
     fn button_action_roundtrips() {
+        assert_eq!(
+            ButtonId::R6_SUPPORTED,
+            [
+                ButtonId::Left,
+                ButtonId::Right,
+                ButtonId::Middle,
+                ButtonId::Backward,
+                ButtonId::Forward,
+                ButtonId::DpiLoopUp,
+            ]
+        );
+
+        let get_btn = build_get_button(2, ButtonId::DpiLoopUp).unwrap();
+        assert_eq!(
+            (
+                get_btn[3],
+                get_btn[4],
+                get_btn[5],
+                get_btn[6],
+                get_btn[7],
+                get_btn[8],
+                get_btn[9],
+                get_btn[10],
+                get_btn[11]
+            ),
+            (2, 15, 3, 0x80, 3, ButtonId::DpiLoopUp.as_u8(), 0, 0xFF, 10)
+        );
+
+        let mut blank_slot = [0u8; REPORT_LEN];
+        blank_slot[10] = 0xFF;
+        blank_slot[11] = 0xFF;
+        assert_eq!(
+            parse_button_action(&blank_slot).unwrap(),
+            ButtonAction::Disabled
+        );
+
         let actions = vec![
             ButtonAction::Disabled,
             ButtonAction::MouseButton(1),
@@ -1826,7 +1932,7 @@ mod tests {
             assert_eq!(pkt[3], 2);
             assert_eq!(pkt[5], 3);
             assert_eq!(pkt[6], 0x00);
-            assert_eq!(pkt[7], 2);
+            assert_eq!(pkt[7], 3);
             assert_eq!(pkt[8], ButtonId::Forward.as_u8());
             assert_eq!(pkt[9], 0);
             let decoded = parse_button_action(&pkt).unwrap();

@@ -20,8 +20,8 @@ Native minimalist Windows desktop configuration and firmware update utility for 
 - **PIDs**: Wired Mouse `0x0021`, 8K Dongle `0x0022`, Mouse Bootloader `0xB021`, 8K Dongle Bootloader `0xB022`.
 - **Interface**: Select `MI_02` (or 65-byte Feature Report collection in DFU mode).
 - **Framing**: 65-byte buffer `buf[0..65]`, `buf[0] = 0x00`, `buf[1] = 0xA1` (ACK) in response, `buf[3] = target` (`0x02` mouse, `0x00` dongle AT405 MCU0, `0x01` dongle 820 RF/MCU1), `buf[4] = payload_len`, `buf[5] = category`, `buf[6] = opcode` (`0x80 | op` for GET).
-- **NewProtocol = 1**: Profile-scoped commands carry `profile_id` (`0..3`) at `buf[7]` and value starting at `buf[8]`.
-- **DFU (`0xB0`)**: Intel HEX parsed into contiguous `Vec<u8>`, chunked by 32 bytes, big-endian address at `pkt[8..12]`, payload at `pkt[12..65]` XORed with `0x55`. 8K Receiver flashes MCU0 (`dev_id = 0`, 1ms/1ms/1ms delays) then MCU1 (`dev_id = 1`, 4ms/5ms/5ms delays).
+- **NewProtocol = 1**: Profile-scoped commands carry 1-based wire `profile_id` (`1..=4`, mapping to `0..=3` in `MouseState`) at `buf[7]` and value starting at `buf[8]` (`active_dpi_stage` is also 1-based `1..=6` on the wire for `0..=5`; `build_set_dpi_stages` uses fixed `payload_len = 26`).
+- **DFU (`0xB0`)**: Intel HEX parsed into contiguous `Vec<u8>`, chunked by 32 bytes, big-endian address at `pkt[8..12]`, payload at `pkt[12..65]` XORed with `0x55`. 8K Receiver flashes MCU0 (`dev_id = 0`, 1ms/1ms/1ms delays) then MCU1 (`dev_id = 1`, 4ms/5ms/5ms delays). `Online` mode automatically falls back to bundled offline `.hex` images on network/HTTP errors, and `enterBL`/`exitBL` feature reports tolerate Windows `ERROR_GEN_FAILURE` (`0x0000001F`) caused by mid-transfer USB resets.
 
 ## Build, Lint & Test Commands (Windows PowerShell)
 Always configure `RUSTUP_HOME` and `CARGO_HOME` in the shell session before calling Cargo:
@@ -32,6 +32,7 @@ $env:PATH = "D:\Programs\Dev\cargo\bin;$env:PATH"
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo test --test live_hardware -- --ignored --nocapture
 cargo build --release
 ```
 

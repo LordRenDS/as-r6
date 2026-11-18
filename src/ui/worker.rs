@@ -259,6 +259,9 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
 
     fn run_loop(&mut self, cmd_rx: &Receiver<WorkerCommand>) {
         self.try_connect_and_hydrate();
+        if let Ok(manifest) = fetch_r6_manifest() {
+            (self.emit)(WorkerEvent::OnlineManifestLoaded(Box::new(manifest)));
+        }
 
         loop {
             match cmd_rx.recv_timeout(COMMAND_POLL_INTERVAL) {
@@ -284,8 +287,8 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
         match R6DeviceManager::connect() {
             Ok((mut dev, mode)) => match R6DeviceManager::load_state(&mut dev, mode) {
                 Ok(loaded) => {
+                    self.state = merge_loaded_state(&self.state, loaded);
                     self.device = Some(dev);
-                    self.state = loaded;
                     self.last_battery_poll = Instant::now();
                     self.emit_state();
                 }
@@ -324,26 +327,17 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
             return;
         }
 
-        if self.state.connection_mode == ConnectionMode::Disconnected {
-            // 8K dongle is plugged in while mouse was sleeping; probe periodically for wake-up.
+        if self.state.connection_mode == ConnectionMode::Wireless8K && self.state.mouse_asleep {
             if now.duration_since(self.last_reconnect_attempt) >= RECONNECT_INTERVAL {
-                self.last_reconnect_attempt = now;
-                if let Some(dev) = self.device.as_mut() {
-                    let mode = R6DeviceManager::determine_dongle_connection_mode(dev);
-                    if mode == ConnectionMode::Wireless8K {
-                        match R6DeviceManager::load_state(dev, mode) {
-                            Ok(loaded) => {
-                                self.state = loaded;
-                                self.last_battery_poll = now;
-                                self.emit_state();
-                            }
-                            Err(_) => {
-                                self.device = None;
-                                self.reset_to_disconnected();
-                            }
-                        }
-                    }
-                }
+                self.probe_sleeping_mouse(now);
+            }
+            return;
+        }
+
+        if self.state.connection_mode == ConnectionMode::Disconnected {
+            if now.duration_since(self.last_reconnect_attempt) >= RECONNECT_INTERVAL {
+                self.device = None;
+                self.try_connect_and_hydrate();
             }
             return;
         }
@@ -354,31 +348,7 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
     }
 
     fn poll_battery_real(&mut self) {
-        self.last_battery_poll = Instant::now();
-        let Some(dev) = self.device.as_mut() else {
-            return;
-        };
-
-        match dev.get_battery() {
-            Ok(bat) => {
-                self.state.battery = Some(bat);
-                (self.emit)(WorkerEvent::BatteryUpdated(Some(bat)));
-            }
-            Err(err) => {
-                if self.state.connection_mode == ConnectionMode::Wireless8K {
-                    let mode = R6DeviceManager::determine_dongle_connection_mode(dev);
-                    if mode == ConnectionMode::Disconnected {
-                        self.state.connection_mode = ConnectionMode::Disconnected;
-                        self.state.battery = None;
-                        self.emit_state();
-                        return;
-                    }
-                }
-                self.device = None;
-                self.reset_to_disconnected();
-                (self.emit)(WorkerEvent::Error(err.to_string()));
-            }
-        }
+        self.poll_battery_with_device();
     }
 
     fn handle_real_command(&mut self, cmd: WorkerCommand) {
@@ -406,7 +376,12 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
                 }
             }
             WorkerCommand::CheckOnlineFirmware => match fetch_r6_manifest() {
-                Ok(manifest) => (self.emit)(WorkerEvent::OnlineManifestLoaded(Box::new(manifest))),
+                Ok(manifest) => {
+                    (self.emit)(WorkerEvent::OnlineManifestLoaded(Box::new(manifest)));
+                    (self.emit)(WorkerEvent::StatusInfo(
+                        "Online firmware catalog updated".to_owned(),
+                    ));
+                }
                 Err(err) => (self.emit)(WorkerEvent::Error(err.to_string())),
             },
             WorkerCommand::StartMouseDfu(source) => {
@@ -533,6 +508,91 @@ impl<T: HidTransport, E: FnMut(WorkerEvent)> DeviceWorker<T, E> {
     fn reset_to_disconnected(&mut self) {
         self.state = MouseState::default();
         self.emit_state();
+    }
+
+    fn probe_sleeping_mouse(&mut self, now: Instant) {
+        self.last_reconnect_attempt = now;
+        let Some(dev) = self.device.as_mut() else {
+            return;
+        };
+        match dev.probe_mouse_awake() {
+            Ok(()) => match R6DeviceManager::load_state(dev, ConnectionMode::Wireless8K) {
+                Ok(loaded) => {
+                    self.state = merge_loaded_state(&self.state, loaded);
+                    self.last_battery_poll = now;
+                    self.emit_state();
+                }
+                Err(ProtocolError::Hid(_)) => {
+                    self.device = None;
+                    self.reset_to_disconnected();
+                }
+                Err(_) => {}
+            },
+            Err(ProtocolError::Hid(_)) => {
+                self.device = None;
+                self.reset_to_disconnected();
+            }
+            Err(ProtocolError::DeviceBusyTimeout { .. }) => {}
+            Err(_) => {
+                if matches!(dev.get_dongle_fw_version(), Err(ProtocolError::Hid(_))) {
+                    self.device = None;
+                    self.reset_to_disconnected();
+                }
+            }
+        }
+    }
+
+    fn poll_battery_with_device(&mut self) {
+        self.last_battery_poll = Instant::now();
+        let Some(dev) = self.device.as_mut() else {
+            return;
+        };
+
+        match dev.probe_battery_fast() {
+            Ok(bat) => {
+                if self.state.mouse_asleep {
+                    self.state.mouse_asleep = false;
+                    match R6DeviceManager::load_state(dev, self.state.connection_mode) {
+                        Ok(loaded) => {
+                            self.state = merge_loaded_state(&self.state, loaded);
+                            self.emit_state();
+                        }
+                        Err(ProtocolError::Hid(_)) => {
+                            self.device = None;
+                            self.reset_to_disconnected();
+                        }
+                        Err(_) => {
+                            self.state.battery = Some(bat);
+                            self.emit_state();
+                        }
+                    }
+                } else {
+                    self.state.battery = Some(bat);
+                    (self.emit)(WorkerEvent::BatteryUpdated(Some(bat)));
+                }
+            }
+            Err(ProtocolError::Hid(_)) => {
+                self.device = None;
+                self.reset_to_disconnected();
+            }
+            Err(ProtocolError::DeviceBusyTimeout { .. })
+                if self.state.connection_mode == ConnectionMode::Wireless8K =>
+            {
+                if dev.get_dongle_fw_version().is_ok() {
+                    self.state.mouse_asleep = true;
+                    self.state.battery = None;
+                    self.emit_state();
+                } else {
+                    self.device = None;
+                    self.reset_to_disconnected();
+                }
+            }
+            Err(err) => {
+                self.device = None;
+                self.reset_to_disconnected();
+                (self.emit)(WorkerEvent::Error(err.to_string()));
+            }
+        }
     }
 
     fn handle_device_or_demo_command(&mut self, cmd: WorkerCommand) {
@@ -932,6 +992,25 @@ fn apply_snapshot_to_device<T: HidTransport>(
     Ok(())
 }
 
+fn merge_loaded_state(previous: &MouseState, loaded: MouseState) -> MouseState {
+    if loaded.connection_mode == ConnectionMode::Wireless8K
+        && loaded.mouse_asleep
+        && previous.connection_mode == ConnectionMode::Wireless8K
+        && previous.mouse_fw_version.is_some()
+    {
+        let mut merged = previous.clone();
+        merged.connection_mode = ConnectionMode::Wireless8K;
+        merged.mouse_asleep = true;
+        merged.battery = None;
+        merged.dongle_fw_version = loaded.dongle_fw_version.or(merged.dongle_fw_version);
+        merged.dongle_rf_fw_version = loaded.dongle_rf_fw_version.or(merged.dongle_rf_fw_version);
+        merged.dongle_led = loaded.dongle_led;
+        merged
+    } else {
+        loaded
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,5 +1114,198 @@ mod tests {
         assert_eq!(worker.state.sleep_secs, 180);
         assert!(!worker.state.dongle_led);
         assert!(matches!(emitted.last(), Some(WorkerEvent::StateUpdated(_))));
+    }
+
+    fn busy_probe_responses() -> Vec<Result<Vec<u8>, ProtocolError>> {
+        (0..4)
+            .map(|_| Ok(MockHidTransport::status_response(0x00).to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn wireless_8k_battery_busy_timeout_marks_mouse_asleep_without_error() {
+        let transport = MockHidTransport::with_handler(|req| {
+            match (req[3], req[5], req[6]) {
+                // Fast battery probe: return busy (0x00) for initial read + 3 quick polls.
+                (2, 0, 0x83) => busy_probe_responses(),
+                // Dongle FW version still responds OK -> dongle is plugged in, mouse asleep.
+                (0, 0, 0x81) => {
+                    let mut resp = MockHidTransport::ok_response_for(req, &[]);
+                    resp[7..11].copy_from_slice(&[0, 0, 3, 0]);
+                    vec![Ok(resp.to_vec())]
+                }
+                _ => panic!("unexpected command: {:02X?}", &req[3..7]),
+            }
+        });
+
+        let dev = R6Device::with_delay_ms(transport, 0);
+        let mut emitted = Vec::new();
+        let demo_profiles = std::array::from_fn(|_| demo_initial_state());
+        let mut worker = DeviceWorker {
+            device: Some(dev),
+            state: MouseState {
+                connection_mode: ConnectionMode::Wireless8K,
+                mouse_asleep: false,
+                battery: Some(BatteryStatus {
+                    is_charging: false,
+                    percent: 80,
+                }),
+                polling_rate: PollingRate::Hz4000,
+                ..MouseState::default()
+            },
+            demo_mode: false,
+            demo_profiles,
+            demo_macros: BTreeMap::new(),
+            poll_interval: Duration::from_secs(15),
+            last_battery_poll: Instant::now(),
+            last_reconnect_attempt: Instant::now(),
+            emit: |evt| emitted.push(evt),
+        };
+
+        worker.poll_battery_with_device();
+
+        assert!(worker.device.is_some());
+        assert_eq!(worker.state.connection_mode, ConnectionMode::Wireless8K);
+        assert!(worker.state.mouse_asleep);
+        assert!(worker.state.battery.is_none());
+        assert_eq!(worker.state.polling_rate, PollingRate::Hz4000);
+        assert!(!emitted.iter().any(|e| matches!(e, WorkerEvent::Error(_))));
+        assert!(matches!(emitted.last(), Some(WorkerEvent::StateUpdated(_))));
+    }
+
+    #[test]
+    fn wireless_8k_sleeping_wake_probe_reloads_and_hid_error_disconnects() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+
+        // mode 0 = sleeping (busy), mode 1 = awake (OK), mode 2 = unplugged (HidError)
+        let hw_mode = Arc::new(AtomicU8::new(0));
+        let hw_mode_cb = Arc::clone(&hw_mode);
+        let transport =
+            MockHidTransport::with_handler(move |req| match hw_mode_cb.load(Ordering::SeqCst) {
+                0 => busy_probe_responses(),
+                1 => {
+                    let mut resp = MockHidTransport::ok_response_for(req, &[]);
+                    match (req[3], req[5], req[6]) {
+                        (2, 0, 0x85) => resp[7] = 1,
+                        (2, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 1]),
+                        (0, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 0]),
+                        (2, 0, 0x83) => resp[8] = 91,
+                        (2, 1, 0x80) => resp[8] = 128,
+                        (2, 1, 0x82) => resp[8] = 1,
+                        (2, 1, 0x81) => {
+                            resp[8] = 1;
+                            resp[9..13].copy_from_slice(&[0x03, 0x20, 0x03, 0x20]);
+                        }
+                        (2, 1, 0x88) => resp[8] = 1,
+                        _ => {}
+                    }
+                    vec![Ok(resp.to_vec())]
+                }
+                _ => vec![Err(ProtocolError::Hid(hidapi::HidError::HidApiError {
+                    message: "dongle unplugged".to_owned(),
+                }))],
+            });
+
+        let dev = R6Device::with_delay_ms(transport, 0);
+        let (tx, rx) = mpsc::channel();
+        let demo_profiles = std::array::from_fn(|_| demo_initial_state());
+        let mut worker = DeviceWorker {
+            device: Some(dev),
+            state: MouseState {
+                connection_mode: ConnectionMode::Wireless8K,
+                mouse_asleep: true,
+                ..MouseState::default()
+            },
+            demo_mode: false,
+            demo_profiles,
+            demo_macros: BTreeMap::new(),
+            poll_interval: Duration::from_secs(15),
+            last_battery_poll: Instant::now(),
+            last_reconnect_attempt: Instant::now() - RECONNECT_INTERVAL,
+            emit: move |evt| {
+                let _ = tx.send(evt);
+            },
+        };
+
+        // 1. Still asleep -> keeps device & Wireless8K + mouse_asleep=true.
+        worker.probe_sleeping_mouse(Instant::now());
+        assert!(worker.device.is_some());
+        assert_eq!(worker.state.connection_mode, ConnectionMode::Wireless8K);
+        assert!(worker.state.mouse_asleep);
+        assert!(rx.try_recv().is_err());
+
+        // 2. Wakes up -> full hydration succeeds and clears mouse_asleep.
+        hw_mode.store(1, Ordering::SeqCst);
+        worker.probe_sleeping_mouse(Instant::now());
+        assert!(worker.device.is_some());
+        assert!(!worker.state.mouse_asleep);
+        assert_eq!(worker.state.polling_rate, PollingRate::Hz8000);
+        assert_eq!(
+            worker.state.battery,
+            Some(BatteryStatus {
+                is_charging: false,
+                percent: 91
+            })
+        );
+        let wake_events: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            wake_events.last(),
+            Some(WorkerEvent::StateUpdated(_))
+        ));
+
+        // 3. Dongle unplugged during battery poll -> resets to Disconnected without Error.
+        hw_mode.store(2, Ordering::SeqCst);
+        worker.poll_battery_with_device();
+        assert!(worker.device.is_none());
+        assert_eq!(worker.state.connection_mode, ConnectionMode::Disconnected);
+        let unplug_events: Vec<_> = rx.try_iter().collect();
+        assert!(!unplug_events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Error(_))));
+        assert!(matches!(
+            unplug_events.last(),
+            Some(WorkerEvent::StateUpdated(_))
+        ));
+    }
+
+    #[test]
+    fn merge_loaded_state_preserves_cached_mouse_settings_when_sleeping() {
+        let cached = MouseState {
+            connection_mode: ConnectionMode::Wireless8K,
+            mouse_asleep: false,
+            mouse_fw_version: Some(FirmwareVersion::from_parts(0, 0, 3, 1)),
+            dongle_fw_version: Some(FirmwareVersion::from_parts(0, 0, 2, 9)),
+            polling_rate: PollingRate::Hz4000,
+            battery: Some(BatteryStatus {
+                is_charging: false,
+                percent: 70,
+            }),
+            ..MouseState::default()
+        };
+        let sleeping_load = MouseState {
+            connection_mode: ConnectionMode::Wireless8K,
+            mouse_asleep: true,
+            dongle_fw_version: Some(FirmwareVersion::from_parts(0, 0, 3, 0)),
+            dongle_rf_fw_version: Some(FirmwareVersion::from_parts(0, 0, 3, 0)),
+            dongle_led: false,
+            battery: None,
+            ..MouseState::default()
+        };
+
+        let merged = merge_loaded_state(&cached, sleeping_load);
+        assert_eq!(merged.connection_mode, ConnectionMode::Wireless8K);
+        assert!(merged.mouse_asleep);
+        assert!(merged.battery.is_none());
+        assert_eq!(
+            merged.mouse_fw_version,
+            Some(FirmwareVersion::from_parts(0, 0, 3, 1))
+        );
+        assert_eq!(merged.polling_rate, PollingRate::Hz4000);
+        assert_eq!(
+            merged.dongle_fw_version,
+            Some(FirmwareVersion::from_parts(0, 0, 3, 0))
+        );
+        assert!(!merged.dongle_led);
     }
 }

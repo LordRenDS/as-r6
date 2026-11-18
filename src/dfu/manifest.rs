@@ -274,23 +274,47 @@ pub fn load_local_hex_firmware(path: &Path) -> Result<ParsedFirmwareImage, DfuEr
     parse_intel_hex(&content)
 }
 
-/// Resolves and parses the mouse firmware image from `source`.
-pub fn load_mouse_image(
-    source: &FirmwareSource,
+fn load_bundled_mouse_with_version(
 ) -> Result<(ParsedFirmwareImage, Option<FirmwareVersion>), DfuError> {
+    let image = load_bundled_mouse_firmware()?;
+    let version = parse_version_from_filename(DEFAULT_MOUSE_HEX_NAME);
+    Ok((image, version))
+}
+
+fn load_bundled_receiver_8k_images() -> Result<(ParsedFirmwareImage, ParsedFirmwareImage), DfuError>
+{
+    Ok((
+        load_bundled_dongle_at405_firmware()?,
+        load_bundled_dongle_820_firmware()?,
+    ))
+}
+
+fn load_mouse_image_with<F, D>(
+    source: &FirmwareSource,
+    fetch_manifest: F,
+    download_hex: D,
+) -> Result<(ParsedFirmwareImage, Option<FirmwareVersion>), DfuError>
+where
+    F: FnOnce() -> Result<R6FirmwareManifest, DfuError>,
+    D: FnOnce(&str) -> Result<String, DfuError>,
+{
     match source {
         FirmwareSource::Online => {
-            let manifest = fetch_r6_manifest()?;
+            let manifest = match fetch_manifest() {
+                Ok(m) => m,
+                Err(DfuError::Network(_)) => return load_bundled_mouse_with_version(),
+                Err(err) => return Err(err),
+            };
             let url = manifest.firmware_url(&manifest.mouse_fw_file);
-            let hex = download_hex_file(&url)?;
+            let hex = match download_hex(&url) {
+                Ok(h) => h,
+                Err(DfuError::Network(_)) => return load_bundled_mouse_with_version(),
+                Err(err) => return Err(err),
+            };
             let image = parse_intel_hex(&hex)?;
             Ok((image, manifest.mouse_fw_version))
         }
-        FirmwareSource::BundledOffline => {
-            let image = load_bundled_mouse_firmware()?;
-            let version = parse_version_from_filename(DEFAULT_MOUSE_HEX_NAME);
-            Ok((image, version))
-        }
+        FirmwareSource::BundledOffline => load_bundled_mouse_with_version(),
         FirmwareSource::LocalFile(path) => {
             let image = load_local_hex_firmware(path)?;
             let version = path
@@ -306,23 +330,48 @@ pub fn load_mouse_image(
     }
 }
 
-/// Resolves and parses both MCU0 (AT405) and MCU1 (820 RF) firmware images for the 8K receiver.
-pub fn load_receiver_8k_images(
+/// Resolves and parses the mouse firmware image from `source`.
+///
+/// When `source` is [`FirmwareSource::Online`] and fetching the manifest or
+/// downloading the `.hex` payload fails with a network/HTTP error, transparently
+/// falls back to [`load_bundled_mouse_firmware`].
+pub fn load_mouse_image(
     source: &FirmwareSource,
-) -> Result<(ParsedFirmwareImage, ParsedFirmwareImage), DfuError> {
+) -> Result<(ParsedFirmwareImage, Option<FirmwareVersion>), DfuError> {
+    load_mouse_image_with(source, fetch_r6_manifest, download_hex_file)
+}
+
+fn load_receiver_8k_images_with<F, D>(
+    source: &FirmwareSource,
+    fetch_manifest: F,
+    mut download_hex: D,
+) -> Result<(ParsedFirmwareImage, ParsedFirmwareImage), DfuError>
+where
+    F: FnOnce() -> Result<R6FirmwareManifest, DfuError>,
+    D: FnMut(&str) -> Result<String, DfuError>,
+{
     match source {
         FirmwareSource::Online => {
-            let manifest = fetch_r6_manifest()?;
+            let manifest = match fetch_manifest() {
+                Ok(m) => m,
+                Err(DfuError::Network(_)) => return load_bundled_receiver_8k_images(),
+                Err(err) => return Err(err),
+            };
             let mcu0_hex =
-                download_hex_file(&manifest.firmware_url(&manifest.receiver_mcu0_fw_file))?;
+                match download_hex(&manifest.firmware_url(&manifest.receiver_mcu0_fw_file)) {
+                    Ok(h) => h,
+                    Err(DfuError::Network(_)) => return load_bundled_receiver_8k_images(),
+                    Err(err) => return Err(err),
+                };
             let mcu1_hex =
-                download_hex_file(&manifest.firmware_url(&manifest.receiver_mcu1_fw_file))?;
+                match download_hex(&manifest.firmware_url(&manifest.receiver_mcu1_fw_file)) {
+                    Ok(h) => h,
+                    Err(DfuError::Network(_)) => return load_bundled_receiver_8k_images(),
+                    Err(err) => return Err(err),
+                };
             Ok((parse_intel_hex(&mcu0_hex)?, parse_intel_hex(&mcu1_hex)?))
         }
-        FirmwareSource::BundledOffline => Ok((
-            load_bundled_dongle_at405_firmware()?,
-            load_bundled_dongle_820_firmware()?,
-        )),
+        FirmwareSource::BundledOffline => load_bundled_receiver_8k_images(),
         FirmwareSource::LocalDualFiles {
             mcu0,
             mcu1: Some(mcu1),
@@ -337,6 +386,17 @@ pub fn load_receiver_8k_images(
             ))
         }
     }
+}
+
+/// Resolves and parses both MCU0 (AT405) and MCU1 (820 RF) firmware images for the 8K receiver.
+///
+/// When `source` is [`FirmwareSource::Online`] and fetching the manifest or
+/// downloading either `.hex` payload fails with a network/HTTP error,
+/// transparently falls back to the bundled AT405 and 820 RF offline images.
+pub fn load_receiver_8k_images(
+    source: &FirmwareSource,
+) -> Result<(ParsedFirmwareImage, ParsedFirmwareImage), DfuError> {
+    load_receiver_8k_images_with(source, fetch_r6_manifest, download_hex_file)
 }
 
 #[cfg(test)]
@@ -448,5 +508,65 @@ mod tests {
             load_receiver_8k_images(&FirmwareSource::LocalFile(PathBuf::from("single.hex"))),
             Err(DfuError::InvalidFirmwareSource(_))
         ));
+    }
+
+    fn synthetic_network_error() -> DfuError {
+        let err = reqwest::blocking::Client::new()
+            .get("http://")
+            .send()
+            .unwrap_err();
+        DfuError::Network(err)
+    }
+
+    #[test]
+    fn online_loader_falls_back_to_bundled_images_on_network_error() {
+        let expected_mouse = load_bundled_mouse_firmware().unwrap();
+        let expected_at405 = load_bundled_dongle_at405_firmware().unwrap();
+        let expected_820 = load_bundled_dongle_820_firmware().unwrap();
+
+        // Manifest fetch failure -> bundled mouse & receiver images.
+        let (mouse_img, mouse_ver) = load_mouse_image_with(
+            &FirmwareSource::Online,
+            || Err(synthetic_network_error()),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(mouse_img, expected_mouse);
+        assert_eq!(mouse_ver, Some(FirmwareVersion::from_parts(0, 0, 3, 1)));
+
+        let (rx0, rx1) = load_receiver_8k_images_with(
+            &FirmwareSource::Online,
+            || Err(synthetic_network_error()),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(rx0, expected_at405);
+        assert_eq!(rx1, expected_820);
+
+        // HEX download failure after manifest fetch -> bundled images.
+        let (mouse_img2, _) = load_mouse_image_with(
+            &FirmwareSource::Online,
+            || Ok(R6FirmwareManifest::bundled()),
+            |_| Err(synthetic_network_error()),
+        )
+        .unwrap();
+        assert_eq!(mouse_img2, expected_mouse);
+
+        let (rx0_2, rx1_2) = load_receiver_8k_images_with(
+            &FirmwareSource::Online,
+            || Ok(R6FirmwareManifest::bundled()),
+            |_| Err(synthetic_network_error()),
+        )
+        .unwrap();
+        assert_eq!(rx0_2, expected_at405);
+        assert_eq!(rx1_2, expected_820);
+
+        // Non-network manifest errors still propagate.
+        let non_net_err = load_mouse_image_with(
+            &FirmwareSource::Online,
+            || Err(DfuError::ManifestMissing("bad manifest".to_owned())),
+            |_| unreachable!(),
+        );
+        assert!(matches!(non_net_err, Err(DfuError::ManifestMissing(_))));
     }
 }

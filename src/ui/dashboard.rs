@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, Vec2};
 
 use crate::config::Language;
 use crate::dfu::manifest::R6FirmwareManifest;
-use crate::protocol::commands::{ConnectionMode, PollingRate, MAX_PROFILES};
+use crate::protocol::commands::{ConnectionMode, FirmwareVersion, PollingRate, MAX_PROFILES};
 use crate::protocol::device::MouseState;
 
 use super::i18n::Strings;
@@ -32,6 +32,9 @@ pub fn show(
     if ctx.state.connection_mode == ConnectionMode::Disconnected {
         show_disconnected_banner(ui, s, ctx.demo_mode, actions);
         ui.add_space(10.0);
+    } else if ctx.state.connection_mode == ConnectionMode::Wireless8K && ctx.state.mouse_asleep {
+        show_sleeping_banner(ui, s);
+        ui.add_space(10.0);
     }
 
     show_device_overview_card(ui, ctx, actions);
@@ -50,30 +53,49 @@ fn show_disconnected_banner(
     actions: &mut UiActions,
 ) {
     theme::subcard_frame().show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             theme::badge(
                 ui,
                 s.conn_disconnected,
                 STATUS_AMBER,
                 Color32::from_rgb(0x2D, 0x22, 0x10),
             );
-            ui.label(s.disconnected_banner);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !demo_mode && ui.button(s.demo_mode).clicked() {
-                    actions.send(WorkerCommand::EnableDemoMode(true));
-                }
-                if theme::primary_button(ui, s.reconnect).clicked() {
-                    actions.send(WorkerCommand::Reconnect);
-                }
-            });
+            ui.add(egui::Label::new(s.disconnected_banner).wrap());
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if theme::primary_button(ui, s.reconnect).clicked() {
+                actions.send(WorkerCommand::Reconnect);
+            }
+            if !demo_mode && ui.button(s.demo_mode).clicked() {
+                actions.send(WorkerCommand::EnableDemoMode(true));
+            }
         });
     });
+}
+
+fn show_sleeping_banner(ui: &mut egui::Ui, s: &Strings) {
+    theme::subcard_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            theme::badge(
+                ui,
+                s.mouse_asleep_short,
+                STATUS_AMBER,
+                Color32::from_rgb(0x2D, 0x22, 0x10),
+            );
+            ui.add(egui::Label::new(s.mouse_sleeping_banner).wrap());
+        });
+    });
+}
+
+fn unified_dongle_fw(state: &MouseState) -> Option<FirmwareVersion> {
+    state.dongle_fw_version.or(state.dongle_rf_fw_version)
 }
 
 fn show_device_overview_card(ui: &mut egui::Ui, ctx: &ViewContext<'_>, actions: &mut UiActions) {
     let s = ctx.strings;
     let state = ctx.state;
-    let connected = state.connection_mode != ConnectionMode::Disconnected;
+    let mouse_awake = state.is_mouse_reachable();
     let update_available = has_newer_firmware(state, ctx.online_manifest);
 
     theme::card_frame().show(ui, |ui| {
@@ -111,12 +133,12 @@ fn show_device_overview_card(ui: &mut egui::Ui, ctx: &ViewContext<'_>, actions: 
                 ui.horizontal(|ui| {
                     let pct = state.battery.map(|b| b.percent);
                     let charging = state.battery.is_some_and(|b| b.is_charging);
-                    theme::battery_bar(ui, pct, charging, connected);
+                    theme::battery_bar(ui, pct, charging, mouse_awake);
                     if ui.button(s.refresh).clicked() {
                         actions.send(WorkerCommand::RefreshTelemetry);
                     }
                 });
-                if state.battery.is_some_and(|b| b.is_charging) && connected {
+                if state.battery.is_some_and(|b| b.is_charging) && mouse_awake {
                     theme::muted_label(ui, s.charging);
                 }
 
@@ -132,12 +154,8 @@ fn show_device_overview_card(ui: &mut egui::Ui, ctx: &ViewContext<'_>, actions: 
                         ui.monospace(s.format_fw(state.mouse_fw_version));
                         ui.end_row();
 
-                        ui.label(s.dongle_at405_fw);
-                        ui.monospace(s.format_fw(state.dongle_fw_version));
-                        ui.end_row();
-
-                        ui.label(s.dongle_rf_fw);
-                        ui.monospace(s.format_fw(state.dongle_rf_fw_version));
+                        ui.label(s.dongle_fw);
+                        ui.monospace(s.format_fw(unified_dongle_fw(state)));
                         ui.end_row();
                     });
             });
@@ -152,7 +170,7 @@ fn show_quick_controls_card(
     view: &mut DashboardViewState,
     actions: &mut UiActions,
 ) {
-    let controls_enabled = state.connection_mode != ConnectionMode::Disconnected;
+    let controls_enabled = state.is_mouse_reachable();
 
     theme::card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -307,13 +325,12 @@ pub fn has_newer_firmware(state: &MouseState, manifest: Option<&R6FirmwareManife
         (Some(cur), Some(latest)) => latest.is_newer_than(&cur),
         _ => false,
     };
-    let mcu0_newer = match (state.dongle_fw_version, m.receiver_mcu0_fw_version) {
+    let dongle_newer = match (
+        unified_dongle_fw(state),
+        m.receiver_mcu0_fw_version.or(m.receiver_mcu1_fw_version),
+    ) {
         (Some(cur), Some(latest)) => latest.is_newer_than(&cur),
         _ => false,
     };
-    let mcu1_newer = match (state.dongle_rf_fw_version, m.receiver_mcu1_fw_version) {
-        (Some(cur), Some(latest)) => latest.is_newer_than(&cur),
-        _ => false,
-    };
-    mouse_newer || mcu0_newer || mcu1_newer
+    mouse_newer || dongle_newer
 }

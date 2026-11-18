@@ -236,7 +236,6 @@ impl AsR6App {
                 }
                 WorkerEvent::OnlineManifestLoaded(manifest) => {
                     self.online_manifest = Some(*manifest);
-                    self.set_info_toast("Online firmware catalog loaded".to_owned());
                 }
                 WorkerEvent::DfuProgress(progress) => {
                     if progress.phase == DfuPhase::Completed || progress.phase == DfuPhase::Failed {
@@ -355,7 +354,7 @@ impl AsR6App {
                         BG_SURFACE_ELEVATED,
                     );
 
-                    if self.state.connection_mode != ConnectionMode::Disconnected {
+                    if self.state.is_mouse_reachable() {
                         if let Some(bat) = self.state.battery {
                             let bolt = if bat.is_charging { " ⚡" } else { "" };
                             let pct = bat.percent.min(100);
@@ -392,7 +391,7 @@ impl AsR6App {
                             self.send_cmd(WorkerCommand::EnableDemoMode(demo));
                         }
 
-                        if self.state.connection_mode != ConnectionMode::Disconnected {
+                        if self.state.is_mouse_reachable() {
                             for p in (0..MAX_PROFILES).rev() {
                                 let selected = self.state.active_profile == p;
                                 if theme::pill_button(ui, selected, &format!("P{}", p + 1))
@@ -598,8 +597,8 @@ impl eframe::App for AsR6App {
 /// Builds a [`TrayStateSnapshot`] reflecting the latest `settings` and device `state`.
 #[must_use]
 pub fn build_tray_snapshot(settings: &AppSettings, state: &MouseState) -> TrayStateSnapshot {
-    let connected = state.connection_mode != ConnectionMode::Disconnected;
-    let active_dpi = if connected {
+    let reachable = state.is_mouse_reachable();
+    let active_dpi = if reachable {
         state
             .dpi_stages
             .get(usize::from(state.active_dpi_stage))
@@ -607,16 +606,17 @@ pub fn build_tray_snapshot(settings: &AppSettings, state: &MouseState) -> TraySt
     } else {
         None
     };
-    let polling_rate_hz = if connected {
+    let polling_rate_hz = if reachable {
         Some(state.polling_rate.hz())
     } else {
         None
     };
+    let battery = if reachable { state.battery } else { None };
 
     TrayStateSnapshot {
         language: settings.language,
         connection_mode: state.connection_mode,
-        battery: state.battery,
+        battery,
         active_dpi,
         polling_rate_hz,
         active_profile: state.active_profile,
@@ -650,5 +650,20 @@ mod tests {
         let snap_conn = build_tray_snapshot(&settings, &connected);
         assert_eq!(snap_conn.active_dpi, Some(800));
         assert_eq!(snap_conn.polling_rate_hz, Some(1000));
+
+        let sleeping = MouseState {
+            connection_mode: ConnectionMode::Wireless8K,
+            mouse_asleep: true,
+            battery: Some(BatteryStatus {
+                is_charging: false,
+                percent: 78,
+            }),
+            ..MouseState::default()
+        };
+        let snap_sleep = build_tray_snapshot(&settings, &sleeping);
+        assert_eq!(snap_sleep.connection_mode, ConnectionMode::Wireless8K);
+        assert!(snap_sleep.battery.is_none());
+        assert!(snap_sleep.active_dpi.is_none());
+        assert!(snap_sleep.polling_rate_hz.is_none());
     }
 }

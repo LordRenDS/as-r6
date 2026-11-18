@@ -244,7 +244,7 @@ pub fn show(
     actions: &mut UiActions,
 ) {
     view.sync_on_profile_change(ctx.state);
-    let enabled = ctx.state.connection_mode != ConnectionMode::Disconnected;
+    let enabled = ctx.state.is_mouse_reachable();
 
     ui.add_enabled_ui(enabled, |ui| {
         ui.columns(2, |cols| {
@@ -277,7 +277,7 @@ fn show_button_list(
             .id_salt("button_list_scroll")
             .max_height(460.0)
             .show(ui, |ui| {
-                for btn in ButtonId::ALL {
+                for btn in ButtonId::R6_SUPPORTED {
                     let selected = view.selected_button == btn;
                     let current = state
                         .buttons
