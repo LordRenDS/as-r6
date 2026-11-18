@@ -1,0 +1,1039 @@
+//! Background device I/O, telemetry polling, DFU execution, and demo-mode worker.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use crate::config::{AppSettings, MAX_BATTERY_POLL_SECS, MIN_BATTERY_POLL_SECS};
+use crate::dfu::manifest::{
+    fetch_r6_manifest, load_mouse_image, load_receiver_8k_images, FirmwareSource,
+    R6FirmwareManifest,
+};
+use crate::dfu::updater::{update_mouse, update_receiver_8k, DfuTiming, RealHidOpener};
+use crate::dfu::{DfuPhase, DfuProgress, DfuTarget};
+use crate::protocol::commands::{
+    BatteryStatus, ButtonAction, ButtonId, ConnectionMode, DpiStage, FirmwareVersion, Lod,
+    MacroEvent, PollingRate, MAX_PROFILES,
+};
+use crate::protocol::device::{MouseState, R6Device, R6DeviceManager};
+use crate::protocol::{HidTransport, ProtocolError, RealHidTransport};
+
+const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Commands sent from the UI thread to the background device worker.
+#[derive(Debug, Clone)]
+pub enum WorkerCommand {
+    /// Attempt an immediate HID reconnection and full state refresh.
+    Reconnect,
+    /// Refresh battery and device state immediately.
+    RefreshTelemetry,
+    /// Toggle offline Demo/Mock device simulation mode.
+    EnableDemoMode(bool),
+    /// Switch active onboard profile (`0..=3`) and reload profile settings.
+    SetProfile(u8),
+    /// Reset a single onboard profile (`0..=3`) to factory defaults.
+    ResetProfile(u8),
+    /// Perform a full factory reset across all profiles.
+    FactoryReset,
+    /// Set USB/wireless polling rate for the active profile.
+    SetPollingRate(PollingRate),
+    /// Set active DPI stage index (`0..dpi_stages.len()`).
+    SetActiveDpiStage(u8),
+    /// Update DPI stage X/Y values and indicator RGB colors for the active profile.
+    SetDpiStages(Vec<DpiStage>),
+    /// Toggle independent X/Y DPI editing for the active profile.
+    SetDpiXyIndependent(bool),
+    /// Set lift-off distance preset for the active profile.
+    SetLod(Lod),
+    /// Set button click debounce time in milliseconds (`0..=30`).
+    SetDebounce(u8),
+    /// Set wireless sleep timeout in seconds (`0xFFFF` = disabled).
+    SetSleepSecs(u16),
+    /// Toggle Angle Snapping for the active profile.
+    SetAngleSnap(bool),
+    /// Toggle MotionSync for the active profile.
+    SetMotionSync(bool),
+    /// Toggle Ripple Control for the active profile.
+    SetRippleControl(bool),
+    /// Toggle Sensor Motion Wakeup for the active profile.
+    SetSensorMoveWakeup(bool),
+    /// Set sensor tracking mode byte for the active profile.
+    SetTrackingMode(u8),
+    /// Toggle 8K dongle status LED for the active profile.
+    SetDongleLed(bool),
+    /// Assign an action to a physical button on the active profile.
+    SetButton {
+        /// Target physical mouse input.
+        button: ButtonId,
+        /// Action to bind.
+        action: ButtonAction,
+    },
+    /// Apply a complete imported profile snapshot to the active profile.
+    ApplyProfileSnapshot(Box<MouseState>),
+    /// Scan onboard macro slots `1..=29` and report occupied sizes.
+    ScanMacros,
+    /// Download and decode a macro sequence from onboard slot `1..=29`.
+    ReadMacro(u16),
+    /// Encode and upload a macro sequence to onboard slot `1..=29`.
+    WriteMacro {
+        /// Onboard macro slot (`1..=29`).
+        macro_id: u16,
+        /// Sequence of recorded/edited macro steps.
+        events: Vec<MacroEvent>,
+    },
+    /// Delete a macro from onboard mouse flash (`1..=29`).
+    DeleteMacro(u16),
+    /// Initiate 2.4G wireless pairing on the 8K dongle.
+    StartPairing,
+    /// Query current 2.4G pairing status from the 8K dongle.
+    CheckPairingStatus,
+    /// Fetch `env-models.json` online firmware catalog from AttackShark's server.
+    CheckOnlineFirmware,
+    /// Run wired mouse DFU firmware update (`0x0021` ↔ `0xB021`).
+    StartMouseDfu(FirmwareSource),
+    /// Run dual-MCU 8K receiver DFU firmware update (`0x0022` ↔ `0xB022`).
+    StartReceiverDfu(FirmwareSource),
+    /// Update periodic battery polling interval in seconds.
+    UpdatePollInterval(u64),
+    /// Terminate the worker thread cleanly.
+    Shutdown,
+}
+
+/// Asynchronous events emitted by the background worker back to the GUI.
+#[derive(Debug, Clone)]
+pub enum WorkerEvent {
+    /// Full [`MouseState`] snapshot refreshed or modified.
+    StateUpdated(Box<MouseState>),
+    /// Periodic battery status update.
+    BatteryUpdated(Option<BatteryStatus>),
+    /// Discovered non-empty onboard macro slots `(macro_id, byte_size)`.
+    MacrosScanned(Vec<(u16, u32)>),
+    /// Decoded macro events downloaded from onboard flash.
+    MacroLoaded {
+        /// Onboard macro slot ID.
+        macro_id: u16,
+        /// Decoded timeline steps.
+        events: Vec<MacroEvent>,
+    },
+    /// Latest 2.4G pairing status byte reported by the 8K dongle.
+    PairingStatus(u8),
+    /// Parsed `env-models.json` firmware catalog retrieved online.
+    OnlineManifestLoaded(Box<R6FirmwareManifest>),
+    /// Live DFU flashing progress update.
+    DfuProgress(DfuProgress),
+    /// DFU firmware update succeeded.
+    DfuCompleted(DfuTarget),
+    /// DFU firmware update aborted with an error message.
+    DfuFailed {
+        /// Target hardware assembly that failed.
+        target: DfuTarget,
+        /// Human-readable error message.
+        error: String,
+    },
+    /// Non-error informational notification.
+    StatusInfo(String),
+    /// Error notification from device I/O or network operation.
+    Error(String),
+}
+
+/// Handle to the spawned background worker thread.
+pub struct WorkerHandle {
+    /// Sender used by the UI thread to queue commands.
+    pub cmd_tx: Sender<WorkerCommand>,
+    /// Receiver polled by the UI thread for state and status events.
+    pub event_rx: Receiver<WorkerEvent>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    /// Sends [`WorkerCommand::Shutdown`] and joins the background worker thread.
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Spawns the background AttackShark R6 device worker thread.
+#[must_use]
+pub fn spawn_device_worker(
+    egui_ctx: egui::Context,
+    initial_settings: &AppSettings,
+) -> WorkerHandle {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let poll_secs = initial_settings
+        .battery_poll_secs
+        .clamp(MIN_BATTERY_POLL_SECS, MAX_BATTERY_POLL_SECS);
+
+    let join_handle = thread::Builder::new()
+        .name("as-r6-device-worker".to_owned())
+        .spawn(move || {
+            let mut worker = DeviceWorker::new(poll_secs, move |evt| {
+                let _ = event_tx.send(evt);
+                egui_ctx.request_repaint();
+            });
+            worker.run_loop(&cmd_rx);
+        })
+        .expect("spawn as-r6 device worker thread");
+
+    WorkerHandle {
+        cmd_tx,
+        event_rx,
+        join_handle: Some(join_handle),
+    }
+}
+
+fn demo_initial_state() -> MouseState {
+    MouseState {
+        connection_mode: ConnectionMode::Mock,
+        active_profile: 0,
+        mouse_fw_version: Some(FirmwareVersion::from_parts(0, 0, 3, 1)),
+        dongle_fw_version: Some(FirmwareVersion::from_parts(0, 0, 3, 0)),
+        dongle_rf_fw_version: Some(FirmwareVersion::from_parts(0, 0, 3, 0)),
+        battery: Some(BatteryStatus {
+            is_charging: false,
+            percent: 84,
+        }),
+        ..MouseState::default()
+    }
+}
+
+fn demo_initial_macros() -> BTreeMap<u16, Vec<MacroEvent>> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        1,
+        vec![
+            MacroEvent::KeyDown(0x04),
+            MacroEvent::DelayMs(35),
+            MacroEvent::KeyUp(0x04),
+        ],
+    );
+    map
+}
+
+struct DeviceWorker<T: HidTransport, E: FnMut(WorkerEvent)> {
+    device: Option<R6Device<T>>,
+    state: MouseState,
+    demo_mode: bool,
+    demo_profiles: [MouseState; MAX_PROFILES as usize],
+    demo_macros: BTreeMap<u16, Vec<MacroEvent>>,
+    poll_interval: Duration,
+    last_battery_poll: Instant,
+    last_reconnect_attempt: Instant,
+    emit: E,
+}
+
+impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
+    fn new(poll_secs: u64, emit: E) -> Self {
+        let base_demo = demo_initial_state();
+        let demo_profiles = std::array::from_fn(|idx| {
+            let mut profile_state = base_demo.clone();
+            profile_state.active_profile = idx as u8;
+            profile_state
+        });
+        let now = Instant::now();
+        Self {
+            device: None,
+            state: MouseState::default(),
+            demo_mode: false,
+            demo_profiles,
+            demo_macros: demo_initial_macros(),
+            poll_interval: Duration::from_secs(poll_secs),
+            last_battery_poll: now,
+            last_reconnect_attempt: now - RECONNECT_INTERVAL,
+            emit,
+        }
+    }
+
+    fn run_loop(&mut self, cmd_rx: &Receiver<WorkerCommand>) {
+        self.try_connect_and_hydrate();
+
+        loop {
+            match cmd_rx.recv_timeout(COMMAND_POLL_INTERVAL) {
+                Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(cmd) => {
+                    self.handle_real_command(cmd);
+                    while let Ok(next_cmd) = cmd_rx.try_recv() {
+                        if matches!(next_cmd, WorkerCommand::Shutdown) {
+                            return;
+                        }
+                        self.handle_real_command(next_cmd);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+
+            self.tick_periodic_real();
+        }
+    }
+
+    fn try_connect_and_hydrate(&mut self) {
+        self.last_reconnect_attempt = Instant::now();
+        match R6DeviceManager::connect() {
+            Ok((mut dev, mode)) => match R6DeviceManager::load_state(&mut dev, mode) {
+                Ok(loaded) => {
+                    self.device = Some(dev);
+                    self.state = loaded;
+                    self.last_battery_poll = Instant::now();
+                    self.emit_state();
+                }
+                Err(err) => {
+                    self.device = None;
+                    self.reset_to_disconnected();
+                    (self.emit)(WorkerEvent::Error(err.to_string()));
+                }
+            },
+            Err(ProtocolError::DeviceNotFound) => {
+                if self.device.is_some()
+                    || self.state.connection_mode != ConnectionMode::Disconnected
+                {
+                    self.device = None;
+                    self.reset_to_disconnected();
+                }
+            }
+            Err(err) => {
+                self.device = None;
+                self.reset_to_disconnected();
+                (self.emit)(WorkerEvent::Error(err.to_string()));
+            }
+        }
+    }
+
+    fn tick_periodic_real(&mut self) {
+        if self.demo_mode {
+            return;
+        }
+
+        let now = Instant::now();
+        if self.device.is_none() {
+            if now.duration_since(self.last_reconnect_attempt) >= RECONNECT_INTERVAL {
+                self.try_connect_and_hydrate();
+            }
+            return;
+        }
+
+        if self.state.connection_mode == ConnectionMode::Disconnected {
+            // 8K dongle is plugged in while mouse was sleeping; probe periodically for wake-up.
+            if now.duration_since(self.last_reconnect_attempt) >= RECONNECT_INTERVAL {
+                self.last_reconnect_attempt = now;
+                if let Some(dev) = self.device.as_mut() {
+                    let mode = R6DeviceManager::determine_dongle_connection_mode(dev);
+                    if mode == ConnectionMode::Wireless8K {
+                        match R6DeviceManager::load_state(dev, mode) {
+                            Ok(loaded) => {
+                                self.state = loaded;
+                                self.last_battery_poll = now;
+                                self.emit_state();
+                            }
+                            Err(_) => {
+                                self.device = None;
+                                self.reset_to_disconnected();
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if now.duration_since(self.last_battery_poll) >= self.poll_interval {
+            self.poll_battery_real();
+        }
+    }
+
+    fn poll_battery_real(&mut self) {
+        self.last_battery_poll = Instant::now();
+        let Some(dev) = self.device.as_mut() else {
+            return;
+        };
+
+        match dev.get_battery() {
+            Ok(bat) => {
+                self.state.battery = Some(bat);
+                (self.emit)(WorkerEvent::BatteryUpdated(Some(bat)));
+            }
+            Err(err) => {
+                if self.state.connection_mode == ConnectionMode::Wireless8K {
+                    let mode = R6DeviceManager::determine_dongle_connection_mode(dev);
+                    if mode == ConnectionMode::Disconnected {
+                        self.state.connection_mode = ConnectionMode::Disconnected;
+                        self.state.battery = None;
+                        self.emit_state();
+                        return;
+                    }
+                }
+                self.device = None;
+                self.reset_to_disconnected();
+                (self.emit)(WorkerEvent::Error(err.to_string()));
+            }
+        }
+    }
+
+    fn handle_real_command(&mut self, cmd: WorkerCommand) {
+        match cmd {
+            WorkerCommand::Reconnect => {
+                if self.demo_mode {
+                    self.emit_state();
+                } else {
+                    self.device = None;
+                    self.try_connect_and_hydrate();
+                }
+            }
+            WorkerCommand::RefreshTelemetry => {
+                if self.demo_mode {
+                    self.emit_state();
+                } else if self.device.is_some()
+                    && matches!(
+                        self.state.connection_mode,
+                        ConnectionMode::Wired | ConnectionMode::Wireless8K
+                    )
+                {
+                    self.poll_battery_real();
+                } else {
+                    self.try_connect_and_hydrate();
+                }
+            }
+            WorkerCommand::CheckOnlineFirmware => match fetch_r6_manifest() {
+                Ok(manifest) => (self.emit)(WorkerEvent::OnlineManifestLoaded(Box::new(manifest))),
+                Err(err) => (self.emit)(WorkerEvent::Error(err.to_string())),
+            },
+            WorkerCommand::StartMouseDfu(source) => {
+                if self.demo_mode {
+                    (self.emit)(WorkerEvent::DfuFailed {
+                        target: DfuTarget::Mouse,
+                        error: "Demo Mode active".to_owned(),
+                    });
+                    return;
+                }
+                self.run_mouse_dfu(source);
+            }
+            WorkerCommand::StartReceiverDfu(source) => {
+                if self.demo_mode {
+                    (self.emit)(WorkerEvent::DfuFailed {
+                        target: DfuTarget::Receiver8K,
+                        error: "Demo Mode active".to_owned(),
+                    });
+                    return;
+                }
+                self.run_receiver_dfu(source);
+            }
+            other => self.handle_device_or_demo_command(other),
+        }
+    }
+
+    fn run_mouse_dfu(&mut self, source: FirmwareSource) {
+        // Release active HID interface before entering bootloader 0xB021.
+        self.device = None;
+        (self.emit)(WorkerEvent::DfuProgress(DfuProgress {
+            mcu_label: "Mouse".to_owned(),
+            phase: DfuPhase::Downloading,
+            percent: 0.0,
+            detail: "Loading mouse firmware image...".to_owned(),
+        }));
+
+        let (image, _) = match load_mouse_image(&source) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                (self.emit)(WorkerEvent::DfuFailed {
+                    target: DfuTarget::Mouse,
+                    error: err.to_string(),
+                });
+                self.try_connect_and_hydrate();
+                return;
+            }
+        };
+
+        let mut opener = RealHidOpener;
+        let emit = &mut self.emit;
+        let result = update_mouse(&mut opener, &image, DfuTiming::mcu0_fast(), |progress| {
+            emit(WorkerEvent::DfuProgress(progress));
+        });
+
+        match result {
+            Ok(_) => {
+                (self.emit)(WorkerEvent::DfuCompleted(DfuTarget::Mouse));
+                self.try_connect_and_hydrate();
+            }
+            Err(err) => {
+                (self.emit)(WorkerEvent::DfuFailed {
+                    target: DfuTarget::Mouse,
+                    error: err.to_string(),
+                });
+                self.try_connect_and_hydrate();
+            }
+        }
+    }
+
+    fn run_receiver_dfu(&mut self, source: FirmwareSource) {
+        // Release active HID interface before entering bootloader 0xB022.
+        self.device = None;
+        (self.emit)(WorkerEvent::DfuProgress(DfuProgress {
+            mcu_label: "8K Receiver MCU0 (AT405)".to_owned(),
+            phase: DfuPhase::Downloading,
+            percent: 0.0,
+            detail: "Loading 8K receiver dual-MCU firmware images...".to_owned(),
+        }));
+
+        let (mcu0, mcu1) = match load_receiver_8k_images(&source) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                (self.emit)(WorkerEvent::DfuFailed {
+                    target: DfuTarget::Receiver8K,
+                    error: err.to_string(),
+                });
+                self.try_connect_and_hydrate();
+                return;
+            }
+        };
+
+        let mut opener = RealHidOpener;
+        let emit = &mut self.emit;
+        let result = update_receiver_8k(
+            &mut opener,
+            &mcu0,
+            &mcu1,
+            DfuTiming::mcu0_fast(),
+            DfuTiming::mcu1_rf(),
+            |progress| emit(WorkerEvent::DfuProgress(progress)),
+        );
+
+        match result {
+            Ok(_) => {
+                (self.emit)(WorkerEvent::DfuCompleted(DfuTarget::Receiver8K));
+                self.try_connect_and_hydrate();
+            }
+            Err(err) => {
+                (self.emit)(WorkerEvent::DfuFailed {
+                    target: DfuTarget::Receiver8K,
+                    error: err.to_string(),
+                });
+                self.try_connect_and_hydrate();
+            }
+        }
+    }
+}
+
+impl<T: HidTransport, E: FnMut(WorkerEvent)> DeviceWorker<T, E> {
+    fn emit_state(&mut self) {
+        (self.emit)(WorkerEvent::StateUpdated(Box::new(self.state.clone())));
+    }
+
+    fn reset_to_disconnected(&mut self) {
+        self.state = MouseState::default();
+        self.emit_state();
+    }
+
+    fn handle_device_or_demo_command(&mut self, cmd: WorkerCommand) {
+        match cmd {
+            WorkerCommand::EnableDemoMode(enabled) => {
+                self.demo_mode = enabled;
+                if enabled {
+                    let active_idx = usize::from(self.state.active_profile.min(MAX_PROFILES - 1));
+                    self.state = self.demo_profiles[active_idx].clone();
+                    self.state.connection_mode = ConnectionMode::Mock;
+                    self.emit_state();
+                    let macro_list: Vec<(u16, u32)> = self
+                        .demo_macros
+                        .iter()
+                        .map(|(&id, ev)| {
+                            (
+                                id,
+                                crate::protocol::commands::encode_macro_events(ev).len() as u32,
+                            )
+                        })
+                        .collect();
+                    (self.emit)(WorkerEvent::MacrosScanned(macro_list));
+                } else if self.device.is_some() {
+                    if let Some(dev) = self.device.as_mut() {
+                        let mode = self.state.connection_mode;
+                        let target_mode = if mode == ConnectionMode::Mock {
+                            ConnectionMode::Disconnected
+                        } else {
+                            mode
+                        };
+                        if let Ok(loaded) = R6DeviceManager::load_state(dev, target_mode) {
+                            self.state = loaded;
+                            self.emit_state();
+                            return;
+                        }
+                    }
+                    self.reset_to_disconnected();
+                } else {
+                    self.reset_to_disconnected();
+                }
+            }
+            WorkerCommand::UpdatePollInterval(secs) => {
+                let clamped = secs.clamp(MIN_BATTERY_POLL_SECS, MAX_BATTERY_POLL_SECS);
+                self.poll_interval = Duration::from_secs(clamped);
+            }
+            other => {
+                if self.demo_mode {
+                    self.handle_demo_command(other);
+                } else {
+                    self.handle_hardware_command(other);
+                }
+            }
+        }
+    }
+
+    fn handle_demo_command(&mut self, cmd: WorkerCommand) {
+        let cur_idx = usize::from(self.state.active_profile.min(MAX_PROFILES - 1));
+        self.demo_profiles[cur_idx] = self.state.clone();
+
+        match cmd {
+            WorkerCommand::SetProfile(profile) => {
+                let p = profile.min(MAX_PROFILES - 1);
+                self.state = self.demo_profiles[usize::from(p)].clone();
+                self.state.active_profile = p;
+                self.state.connection_mode = ConnectionMode::Mock;
+                self.emit_state();
+            }
+            WorkerCommand::ResetProfile(profile) => {
+                let p = profile.min(MAX_PROFILES - 1);
+                let mut reset = demo_initial_state();
+                reset.active_profile = p;
+                self.demo_profiles[usize::from(p)] = reset.clone();
+                if self.state.active_profile == p {
+                    self.state = reset;
+                    self.emit_state();
+                }
+            }
+            WorkerCommand::FactoryReset => {
+                let base = demo_initial_state();
+                for (idx, slot) in self.demo_profiles.iter_mut().enumerate() {
+                    *slot = base.clone();
+                    slot.active_profile = idx as u8;
+                }
+                self.state = self.demo_profiles[0].clone();
+                self.emit_state();
+            }
+            WorkerCommand::SetPollingRate(rate) => {
+                self.state.polling_rate = rate;
+                self.emit_state();
+            }
+            WorkerCommand::SetActiveDpiStage(stage) => {
+                let max_idx = self.state.dpi_stages.len().saturating_sub(1) as u8;
+                self.state.active_dpi_stage = stage.min(max_idx);
+                self.emit_state();
+            }
+            WorkerCommand::SetDpiStages(stages) => {
+                if !stages.is_empty() {
+                    let max_idx = stages.len().saturating_sub(1) as u8;
+                    self.state.dpi_stages = stages;
+                    self.state.active_dpi_stage = self.state.active_dpi_stage.min(max_idx);
+                    self.emit_state();
+                }
+            }
+            WorkerCommand::SetDpiXyIndependent(enabled) => {
+                self.state.dpi_xy_independent = enabled;
+                self.emit_state();
+            }
+            WorkerCommand::SetLod(lod) => {
+                self.state.lod = lod;
+                self.emit_state();
+            }
+            WorkerCommand::SetDebounce(ms) => {
+                self.state.debounce_ms = ms;
+                self.emit_state();
+            }
+            WorkerCommand::SetSleepSecs(secs) => {
+                self.state.sleep_secs = secs;
+                self.emit_state();
+            }
+            WorkerCommand::SetAngleSnap(enabled) => {
+                self.state.angle_snap = enabled;
+                self.emit_state();
+            }
+            WorkerCommand::SetMotionSync(enabled) => {
+                self.state.motion_sync = enabled;
+                self.emit_state();
+            }
+            WorkerCommand::SetRippleControl(enabled) => {
+                self.state.ripple_control = enabled;
+                self.emit_state();
+            }
+            WorkerCommand::SetSensorMoveWakeup(enabled) => {
+                self.state.sensor_move_wakeup = enabled;
+                self.emit_state();
+            }
+            WorkerCommand::SetTrackingMode(mode) => {
+                self.state.tracking_mode = mode;
+                self.emit_state();
+            }
+            WorkerCommand::SetDongleLed(enabled) => {
+                self.state.dongle_led = enabled;
+                self.emit_state();
+            }
+            WorkerCommand::SetButton { button, action } => {
+                self.state.buttons.insert(button, action);
+                self.emit_state();
+            }
+            WorkerCommand::ApplyProfileSnapshot(snapshot) => {
+                let active_profile = self.state.active_profile;
+                let fw_m = self.state.mouse_fw_version;
+                let fw_d = self.state.dongle_fw_version;
+                let fw_rf = self.state.dongle_rf_fw_version;
+                let batt = self.state.battery;
+                self.state = *snapshot;
+                self.state.connection_mode = ConnectionMode::Mock;
+                self.state.active_profile = active_profile;
+                self.state.mouse_fw_version = fw_m;
+                self.state.dongle_fw_version = fw_d;
+                self.state.dongle_rf_fw_version = fw_rf;
+                self.state.battery = batt;
+                self.emit_state();
+            }
+            WorkerCommand::ScanMacros => {
+                let list: Vec<(u16, u32)> = self
+                    .demo_macros
+                    .iter()
+                    .map(|(&id, ev)| {
+                        (
+                            id,
+                            crate::protocol::commands::encode_macro_events(ev).len() as u32,
+                        )
+                    })
+                    .collect();
+                (self.emit)(WorkerEvent::MacrosScanned(list));
+            }
+            WorkerCommand::ReadMacro(macro_id) => {
+                let events = self.demo_macros.get(&macro_id).cloned().unwrap_or_default();
+                (self.emit)(WorkerEvent::MacroLoaded { macro_id, events });
+            }
+            WorkerCommand::WriteMacro { macro_id, events } => {
+                self.demo_macros.insert(macro_id, events);
+                let list: Vec<(u16, u32)> = self
+                    .demo_macros
+                    .iter()
+                    .map(|(&id, ev)| {
+                        (
+                            id,
+                            crate::protocol::commands::encode_macro_events(ev).len() as u32,
+                        )
+                    })
+                    .collect();
+                (self.emit)(WorkerEvent::MacrosScanned(list));
+                (self.emit)(WorkerEvent::StatusInfo(format!(
+                    "Demo macro slot #{macro_id} updated"
+                )));
+            }
+            WorkerCommand::DeleteMacro(macro_id) => {
+                self.demo_macros.remove(&macro_id);
+                let list: Vec<(u16, u32)> = self
+                    .demo_macros
+                    .iter()
+                    .map(|(&id, ev)| {
+                        (
+                            id,
+                            crate::protocol::commands::encode_macro_events(ev).len() as u32,
+                        )
+                    })
+                    .collect();
+                (self.emit)(WorkerEvent::MacrosScanned(list));
+            }
+            WorkerCommand::StartPairing => {
+                (self.emit)(WorkerEvent::PairingStatus(1));
+            }
+            WorkerCommand::CheckPairingStatus => {
+                (self.emit)(WorkerEvent::PairingStatus(2));
+            }
+            WorkerCommand::Reconnect
+            | WorkerCommand::RefreshTelemetry
+            | WorkerCommand::EnableDemoMode(_)
+            | WorkerCommand::UpdatePollInterval(_)
+            | WorkerCommand::CheckOnlineFirmware
+            | WorkerCommand::StartMouseDfu(_)
+            | WorkerCommand::StartReceiverDfu(_)
+            | WorkerCommand::Shutdown => {}
+        }
+
+        let updated_idx = usize::from(self.state.active_profile.min(MAX_PROFILES - 1));
+        self.demo_profiles[updated_idx] = self.state.clone();
+    }
+
+    fn handle_hardware_command(&mut self, cmd: WorkerCommand) {
+        let Some(dev) = self.device.as_mut() else {
+            (self.emit)(WorkerEvent::Error(ProtocolError::NotConnected.to_string()));
+            return;
+        };
+        let mode = self.state.connection_mode;
+
+        let res: Result<bool, ProtocolError> = (|| match cmd {
+            WorkerCommand::SetProfile(profile) => {
+                self.state = R6DeviceManager::switch_profile_and_reload(dev, mode, profile)?;
+                Ok(true)
+            }
+            WorkerCommand::ResetProfile(profile) => {
+                dev.reset_profile(profile)?;
+                self.state = R6DeviceManager::load_state(dev, mode)?;
+                Ok(true)
+            }
+            WorkerCommand::FactoryReset => {
+                dev.factory_reset()?;
+                self.state = R6DeviceManager::load_state(dev, mode)?;
+                Ok(true)
+            }
+            WorkerCommand::SetPollingRate(rate) => {
+                R6DeviceManager::apply_polling_rate(dev, &mut self.state, rate)?;
+                Ok(true)
+            }
+            WorkerCommand::SetActiveDpiStage(stage) => {
+                R6DeviceManager::apply_active_dpi_stage(dev, &mut self.state, stage)?;
+                Ok(true)
+            }
+            WorkerCommand::SetDpiStages(stages) => {
+                R6DeviceManager::apply_dpi_stages(dev, &mut self.state, stages)?;
+                Ok(true)
+            }
+            WorkerCommand::SetDpiXyIndependent(enabled) => {
+                R6DeviceManager::apply_dpi_xy_independent(dev, &mut self.state, enabled)?;
+                Ok(true)
+            }
+            WorkerCommand::SetLod(lod) => {
+                R6DeviceManager::apply_lod(dev, &mut self.state, lod)?;
+                Ok(true)
+            }
+            WorkerCommand::SetDebounce(ms) => {
+                R6DeviceManager::apply_debounce_time(dev, &mut self.state, ms)?;
+                Ok(true)
+            }
+            WorkerCommand::SetSleepSecs(secs) => {
+                R6DeviceManager::apply_sleep_time(dev, &mut self.state, secs)?;
+                Ok(true)
+            }
+            WorkerCommand::SetAngleSnap(enabled) => {
+                R6DeviceManager::apply_angle_snap(dev, &mut self.state, enabled)?;
+                Ok(true)
+            }
+            WorkerCommand::SetMotionSync(enabled) => {
+                R6DeviceManager::apply_motion_sync(dev, &mut self.state, enabled)?;
+                Ok(true)
+            }
+            WorkerCommand::SetRippleControl(enabled) => {
+                R6DeviceManager::apply_ripple_control(dev, &mut self.state, enabled)?;
+                Ok(true)
+            }
+            WorkerCommand::SetSensorMoveWakeup(enabled) => {
+                R6DeviceManager::apply_sensor_move_wakeup(dev, &mut self.state, enabled)?;
+                Ok(true)
+            }
+            WorkerCommand::SetTrackingMode(tracking_mode) => {
+                R6DeviceManager::apply_tracking_mode(dev, &mut self.state, tracking_mode)?;
+                Ok(true)
+            }
+            WorkerCommand::SetDongleLed(enabled) => {
+                R6DeviceManager::apply_dongle_led(dev, &mut self.state, enabled)?;
+                Ok(true)
+            }
+            WorkerCommand::SetButton { button, action } => {
+                R6DeviceManager::apply_button(dev, &mut self.state, button, action)?;
+                Ok(true)
+            }
+            WorkerCommand::ApplyProfileSnapshot(snapshot) => {
+                apply_snapshot_to_device(dev, &mut self.state, *snapshot)?;
+                Ok(true)
+            }
+            WorkerCommand::ScanMacros => {
+                let list = dev.get_existing_macros()?;
+                (self.emit)(WorkerEvent::MacrosScanned(list));
+                Ok(false)
+            }
+            WorkerCommand::ReadMacro(macro_id) => {
+                let events = dev.download_macro(macro_id)?;
+                (self.emit)(WorkerEvent::MacroLoaded { macro_id, events });
+                Ok(false)
+            }
+            WorkerCommand::WriteMacro { macro_id, events } => {
+                R6DeviceManager::upload_macro(dev, macro_id, &events)?;
+                let list = dev.get_existing_macros()?;
+                (self.emit)(WorkerEvent::MacrosScanned(list));
+                (self.emit)(WorkerEvent::StatusInfo(format!(
+                    "Macro slot #{macro_id} written to mouse"
+                )));
+                Ok(false)
+            }
+            WorkerCommand::DeleteMacro(macro_id) => {
+                dev.delete_macro(macro_id)?;
+                let list = dev.get_existing_macros()?;
+                (self.emit)(WorkerEvent::MacrosScanned(list));
+                Ok(false)
+            }
+            WorkerCommand::StartPairing => {
+                dev.set_pair_status(1)?;
+                let status = dev.get_pair_status().unwrap_or(1);
+                (self.emit)(WorkerEvent::PairingStatus(status));
+                Ok(false)
+            }
+            WorkerCommand::CheckPairingStatus => {
+                let status = dev.get_pair_status()?;
+                (self.emit)(WorkerEvent::PairingStatus(status));
+                Ok(false)
+            }
+            WorkerCommand::Reconnect
+            | WorkerCommand::RefreshTelemetry
+            | WorkerCommand::EnableDemoMode(_)
+            | WorkerCommand::UpdatePollInterval(_)
+            | WorkerCommand::CheckOnlineFirmware
+            | WorkerCommand::StartMouseDfu(_)
+            | WorkerCommand::StartReceiverDfu(_)
+            | WorkerCommand::Shutdown => Ok(false),
+        })();
+
+        match res {
+            Ok(true) => self.emit_state(),
+            Ok(false) => {}
+            Err(err) => (self.emit)(WorkerEvent::Error(err.to_string())),
+        }
+    }
+}
+
+fn apply_snapshot_to_device<T: HidTransport>(
+    dev: &mut R6Device<T>,
+    state: &mut MouseState,
+    snapshot: MouseState,
+) -> Result<(), ProtocolError> {
+    R6DeviceManager::apply_polling_rate(dev, state, snapshot.polling_rate)?;
+    if !snapshot.dpi_stages.is_empty() {
+        R6DeviceManager::apply_dpi_stages(dev, state, snapshot.dpi_stages)?;
+        let max_stage = state.dpi_stages.len().saturating_sub(1) as u8;
+        R6DeviceManager::apply_active_dpi_stage(
+            dev,
+            state,
+            snapshot.active_dpi_stage.min(max_stage),
+        )?;
+    }
+    R6DeviceManager::apply_dpi_xy_independent(dev, state, snapshot.dpi_xy_independent)?;
+    R6DeviceManager::apply_lod(dev, state, snapshot.lod)?;
+    R6DeviceManager::apply_debounce_time(dev, state, snapshot.debounce_ms)?;
+    R6DeviceManager::apply_sleep_time(dev, state, snapshot.sleep_secs)?;
+    R6DeviceManager::apply_angle_snap(dev, state, snapshot.angle_snap)?;
+    R6DeviceManager::apply_motion_sync(dev, state, snapshot.motion_sync)?;
+    R6DeviceManager::apply_ripple_control(dev, state, snapshot.ripple_control)?;
+    R6DeviceManager::apply_sensor_move_wakeup(dev, state, snapshot.sensor_move_wakeup)?;
+    R6DeviceManager::apply_tracking_mode(dev, state, snapshot.tracking_mode)?;
+    if state.connection_mode == ConnectionMode::Wireless8K {
+        R6DeviceManager::apply_dongle_led(dev, state, snapshot.dongle_led)?;
+    }
+    for (button, action) in snapshot.buttons {
+        R6DeviceManager::apply_button(dev, state, button, action)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::mock::MockHidTransport;
+
+    #[test]
+    fn demo_worker_updates_state_macros_and_profiles_cleanly() {
+        let (tx, rx) = mpsc::channel();
+        let demo_profiles = std::array::from_fn(|idx| {
+            let mut s = demo_initial_state();
+            s.active_profile = idx as u8;
+            s
+        });
+        let mut worker: DeviceWorker<MockHidTransport, _> = DeviceWorker {
+            device: None,
+            state: MouseState::default(),
+            demo_mode: false,
+            demo_profiles,
+            demo_macros: demo_initial_macros(),
+            poll_interval: Duration::from_secs(15),
+            last_battery_poll: Instant::now(),
+            last_reconnect_attempt: Instant::now(),
+            emit: move |evt| {
+                let _ = tx.send(evt);
+            },
+        };
+
+        worker.handle_device_or_demo_command(WorkerCommand::EnableDemoMode(true));
+        assert_eq!(worker.state.connection_mode, ConnectionMode::Mock);
+
+        worker.handle_device_or_demo_command(WorkerCommand::SetPollingRate(PollingRate::Hz4000));
+        assert_eq!(worker.state.polling_rate, PollingRate::Hz4000);
+
+        worker.handle_device_or_demo_command(WorkerCommand::SetProfile(1));
+        assert_eq!(worker.state.active_profile, 1);
+        assert_eq!(worker.state.polling_rate, PollingRate::Hz1000);
+
+        worker.handle_device_or_demo_command(WorkerCommand::SetProfile(0));
+        assert_eq!(worker.state.polling_rate, PollingRate::Hz4000);
+
+        let macro_steps = vec![
+            MacroEvent::KeyDown(0x05),
+            MacroEvent::DelayMs(40),
+            MacroEvent::KeyUp(0x05),
+        ];
+        worker.handle_device_or_demo_command(WorkerCommand::WriteMacro {
+            macro_id: 3,
+            events: macro_steps.clone(),
+        });
+        worker.handle_device_or_demo_command(WorkerCommand::ReadMacro(3));
+        assert!(rx.try_iter().any(|e| matches!(
+            e,
+            WorkerEvent::MacroLoaded { macro_id: 3, events: loaded } if loaded == macro_steps
+        )));
+
+        worker.handle_device_or_demo_command(WorkerCommand::ResetProfile(0));
+        assert_eq!(worker.state.polling_rate, PollingRate::Hz1000);
+
+        worker.handle_device_or_demo_command(WorkerCommand::EnableDemoMode(false));
+        assert_eq!(worker.state.connection_mode, ConnectionMode::Disconnected);
+    }
+
+    #[test]
+    fn mock_hardware_worker_applies_commands_and_snapshot() {
+        let transport = MockHidTransport::with_handler(|req| {
+            vec![Ok(MockHidTransport::ok_response_for(req, &[]).to_vec())]
+        });
+        let dev = R6Device::with_delay_ms(transport, 0);
+        let mut emitted = Vec::new();
+
+        let demo_profiles = std::array::from_fn(|_| demo_initial_state());
+        let mut worker = DeviceWorker {
+            device: Some(dev),
+            state: MouseState {
+                connection_mode: ConnectionMode::Wireless8K,
+                ..MouseState::default()
+            },
+            demo_mode: false,
+            demo_profiles,
+            demo_macros: BTreeMap::new(),
+            poll_interval: Duration::from_secs(15),
+            last_battery_poll: Instant::now(),
+            last_reconnect_attempt: Instant::now(),
+            emit: |evt| emitted.push(evt),
+        };
+
+        let imported = MouseState {
+            polling_rate: PollingRate::Hz8000,
+            lod: Lod::Mm0_7,
+            debounce_ms: 2,
+            sleep_secs: 180,
+            dongle_led: false,
+            ..MouseState::default()
+        };
+
+        worker
+            .handle_device_or_demo_command(WorkerCommand::ApplyProfileSnapshot(Box::new(imported)));
+        assert_eq!(worker.state.polling_rate, PollingRate::Hz8000);
+        assert_eq!(worker.state.lod, Lod::Mm0_7);
+        assert_eq!(worker.state.debounce_ms, 2);
+        assert_eq!(worker.state.sleep_secs, 180);
+        assert!(!worker.state.dongle_led);
+        assert!(matches!(emitted.last(), Some(WorkerEvent::StateUpdated(_))));
+    }
+}

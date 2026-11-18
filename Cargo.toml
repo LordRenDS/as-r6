@@ -1,0 +1,23 @@
+[package]
+name = "as-r6"
+version = "0.1.0"
+edition = "2021"
+description = "Native desktop configuration and firmware update utility for the AttackShark R6 mouse and 8K receiver"
+license = "MIT"
+
+[dependencies]
+eframe = "0.37"
+egui = "0.37"
+egui_extras = { version = "0.37", features = ["all_loaders"] }
+hidapi = "2.6"
+tray-icon = "0.26"
+image = "0.25"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rfd = "0.18"
+winreg = "0.56"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
