@@ -5,15 +5,15 @@ A lightweight, native Windows desktop configuration and firmware update utility 
 Designed as a fast, zero-bloat replacement for the stock ~100 MB WinForms/CEF installer and browser-only WebHID configurator:
 - **Zero WebView2 / Chromium / Electron overhead** — pure Rust native GUI (`eframe` / `egui`) compiled to a single standalone executable.
 - **Native Windows System Tray** — dynamically rendered `32×32` RGBA battery badge (`--` / `0..100%` + charging bolt), color-coded by charge level, with localized RU/EN context menu, profile switching, and `--minimized` autostart (`HKCU\...\Run`).
-- **Built-in OTA & Offline DFU Recovery** — supports online firmware checks (`env-models.json`), bundled verified `.hex` images for offline recovery, and custom local `.hex` files for both the Mouse MCU and the Dual-MCU 8K Receiver (`AT405` + `820 RF`).
+- **Built-in OTA & Offline DFU Recovery** — 2-mode firmware source UI (**Online Update** fetching `env-models.json` with automatic fallback to bundled verified `.hex` images when offline, plus **Manual (.hex files)**) for both the Mouse MCU and the Dual-MCU 8K Receiver (`AT405` + `820 RF`).
 
 ---
 
 ## Features
 
 - **Dashboard**: Wired USB / 8K Wireless / Sleep status overview, battery bar with configurable polling (`5..=300s`), firmware version readout, online update notification, quick profile/DPI/polling switches, and interactive 2.4G receiver pairing guide.
-- **Sensor & DPI (`PAW3950`)**: 1–6 configurable DPI stages (`50..=42000 DPI`, step `50`), independent X/Y DPI mode, per-stage RGB indicator color picker, polling rate (`125`–`8000 Hz`, automatically marking `2000/4000/8000 Hz` as wireless-only when wired), Lift-Off Distance (`0.7 / 1.0 / 2.0 mm`), click debounce (`0..=30 ms`), wireless sleep presets (`15s..30m` or Off), Motion Sync, Angle Snap, Ripple Control, Sensor Motion Wakeup, Tracking Mode, and 8K Dongle LED toggle.
-- **Button Remapper**: Remap all 11 inputs (`Left`, `Right`, `Middle`, `Back`, `Forward`, `Scroll Up/Down`, `DPI +/-`, `DPI Loop +/-`) to mouse clicks, rapid fire-click, keyboard shortcuts, multimedia keys, system power keys, DPI lock, profile cycling, battery indicator, or macro slots.
+- **Sensor & DPI (`PAW3950`)**: 1–6 configurable DPI stages (`50..=42000 DPI`, step `50`), independent X/Y DPI mode, per-stage RGB indicator color picker, polling rate (`125`–`8000 Hz`, automatically marking `2000/4000/8000 Hz` as wireless-only when wired), Lift-Off Distance (`0.7 / 1.0 / 2.0 mm`), click debounce (`0..=30 ms`), wireless sleep presets (`15s..30m` or Off), Motion Sync, Angle Snap, Ripple Control, Tracking Mode, and 8K Dongle LED toggle.
+- **Button Remapper**: Remap all 6 physical AttackShark R6 buttons (`Left`, `Right`, `Middle`, `Back`, `Forward`, `DPI Loop`) to mouse clicks, rapid fire-click, keyboard shortcuts, multimedia keys, system power keys, DPI lock, profile cycling, battery indicator, or macro slots.
 - **Macro Editor**: Create, reorder, and edit key down/up, modifier, mouse click, scroll, and millisecond delay steps; save locally in `settings.json` or read/write/delete across onboard mouse slots `1..=29`.
 - **Firmware OTA/DFU**: Safe state-machine flashing with 32-byte XOR-`0x55` payload encoding and byte-for-byte flash verification for Mouse R6 (`0x0021` ↔ `0xB021`) and Dual-MCU 8K Receiver (`0x0022` ↔ `0xB022`).
 - **System & Demo Mode**: Bilingual **Russian / English** interface, JSON profile export/import, profile/factory resets with confirmation, and an offline **Demo Mode** to explore all features without hardware plugged in.
@@ -75,6 +75,9 @@ cargo clippy --all-targets -- -D warnings
 # Run full unit & mock-protocol/DFU test suite
 cargo test
 
+# Optional read-only live USB hardware smoke test (requires physical R6 mouse or 8K dongle)
+cargo test --test live_hardware -- --ignored --nocapture
+
 # Build optimized standalone binary (target\release\as-r6.exe)
 cargo build --release
 ```
@@ -89,7 +92,7 @@ cargo build --release
 
 1. **Mouse Firmware DFU (`0x0021` ↔ `0xB021`)**: Always connect the AttackShark R6 mouse **directly via USB cable** before starting a mouse firmware update.
 2. **8K Receiver Dual-MCU DFU (`0x0022` ↔ `0xB022`)**: Do **not** unplug the 8K receiver until both `AT405 (MCU0)` and `820 RF (MCU1)` phases report completion.
-3. If an interruption occurs, bundled offline `.hex` firmware inside `as-r6` can be used to re-flash in **Bundled (Offline)** or **Local .hex** mode.
+3. If an interruption occurs, re-flash via **Online Update** (which automatically falls back to bundled verified `.hex` firmware offline) or pick local `.hex` files in **Manual (.hex files)** mode.
 
 ---
 
