@@ -5,3 +5,4 @@ pub mod config;
 pub mod dfu;
 pub mod protocol;
 pub mod tray;
+pub mod ui;
