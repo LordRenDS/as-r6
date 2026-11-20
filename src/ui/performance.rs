@@ -138,7 +138,7 @@ fn show_dpi_card(
                     if xy_independent {
                         ui.label("X:");
                     }
-                    let (x_changed, x_commit) = dpi_axis_controls(ui, &mut stage.x);
+                    let (x_changed, x_commit) = dpi_axis_controls(ui, ("dpi_x", idx), &mut stage.x);
                     if x_changed {
                         if !xy_independent {
                             stage.y = stage.x;
@@ -149,7 +149,8 @@ fn show_dpi_card(
 
                     if xy_independent {
                         ui.label("Y:");
-                        let (y_changed, y_commit) = dpi_axis_controls(ui, &mut stage.y);
+                        let (y_changed, y_commit) =
+                            dpi_axis_controls(ui, ("dpi_y", idx), &mut stage.y);
                         if y_changed {
                             view.dirty_dpi = true;
                         }
@@ -176,25 +177,25 @@ fn show_dpi_card(
     });
 }
 
-fn dpi_axis_controls(ui: &mut egui::Ui, value: &mut u16) -> (bool, bool) {
+fn dpi_axis_controls(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut u16,
+) -> (bool, bool) {
     let slider = ui.add(
         egui::Slider::new(value, MIN_DPI..=MAX_DPI)
             .step_by(DPI_STEP)
             .show_value(false),
     );
-    let drag = ui.add(
-        egui::DragValue::new(value)
-            .range(MIN_DPI..=MAX_DPI)
-            .speed(DPI_STEP)
-            .suffix(" DPI"),
-    );
+    let num = theme::numeric_input(ui, id_salt, value, MIN_DPI..=MAX_DPI, 50, 58.0, Some("DPI"));
 
-    let changed = slider.changed() || drag.changed();
-    if changed {
+    if slider.changed() {
         *value = round_dpi(*value);
     }
-    let commit = should_commit(&slider) || should_commit(&drag);
-    (changed, commit)
+    (
+        slider.changed() || num.changed,
+        should_commit(&slider) || num.committed,
+    )
 }
 
 fn show_polling_card(ui: &mut egui::Ui, s: &Strings, state: &MouseState, actions: &mut UiActions) {
@@ -258,9 +259,19 @@ fn show_sensor_and_power_card(
 
                 ui.label(s.debounce_label);
                 ui.horizontal(|ui| {
-                    let slider = ui
-                        .add(egui::Slider::new(&mut view.draft_debounce_ms, 0..=30).suffix(" ms"));
-                    if should_commit(&slider) {
+                    let slider = ui.add(
+                        egui::Slider::new(&mut view.draft_debounce_ms, 0..=30).show_value(false),
+                    );
+                    let num = theme::numeric_input(
+                        ui,
+                        "debounce_ms",
+                        &mut view.draft_debounce_ms,
+                        0..=30,
+                        1,
+                        40.0,
+                        Some("ms"),
+                    );
+                    if should_commit(&slider) || num.committed {
                         actions.send(WorkerCommand::SetDebounce(view.draft_debounce_ms));
                     }
                 });

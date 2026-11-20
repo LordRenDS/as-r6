@@ -122,7 +122,15 @@ fn show_slot_sidebar(
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 ui.label(s.macro_slot_label);
-                ui.add(egui::DragValue::new(&mut view.active_slot).range(1..=MAX_MACRO_SLOTS));
+                theme::numeric_input(
+                    ui,
+                    "macro_active_slot",
+                    &mut view.active_slot,
+                    1..=MAX_MACRO_SLOTS,
+                    1,
+                    48.0,
+                    None,
+                );
                 ui.end_row();
 
                 ui.label(s.macro_name);
@@ -267,8 +275,14 @@ fn show_sequence_editor(
                             match event {
                                 MacroEvent::DelayMs(ms) => {
                                     ui.label("Delay:");
-                                    ui.add(
-                                        egui::DragValue::new(ms).range(1..=60_000).suffix(" ms"),
+                                    theme::numeric_input(
+                                        ui,
+                                        ("macro_step_delay", idx),
+                                        ms,
+                                        1..=60_000,
+                                        1,
+                                        56.0,
+                                        Some("ms"),
                                     );
                                 }
                                 other => {
@@ -322,10 +336,14 @@ fn show_step_insert_controls(
                         ui.selectable_value(&mut view.selected_hid_key, code, name);
                     }
                 });
-            ui.add(
-                egui::DragValue::new(&mut view.tap_hold_ms)
-                    .range(1..=5000)
-                    .suffix(" ms"),
+            theme::numeric_input(
+                ui,
+                "macro_tap_hold_ms",
+                &mut view.tap_hold_ms,
+                1..=5000,
+                1,
+                52.0,
+                Some("ms"),
             );
             if theme::primary_button(ui, s.add_key_press_release).clicked() {
                 view.draft_events
@@ -397,10 +415,14 @@ fn show_step_insert_controls(
             if ui.button(s.add_scroll_down).clicked() {
                 view.draft_events.push(MacroEvent::ScrollDown);
             }
-            ui.add(
-                egui::DragValue::new(&mut view.insert_delay_ms)
-                    .range(1..=60_000)
-                    .suffix(" ms"),
+            theme::numeric_input(
+                ui,
+                "macro_insert_delay_ms",
+                &mut view.insert_delay_ms,
+                1..=60_000,
+                1,
+                56.0,
+                Some("ms"),
             );
             if ui.button(s.add_delay).clicked() {
                 view.draft_events
