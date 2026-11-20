@@ -19,10 +19,46 @@ use crate::protocol::commands::{
     MacroEvent, PollingRate, MAX_PROFILES,
 };
 use crate::protocol::device::{MouseState, R6Device, R6DeviceManager};
-use crate::protocol::{HidTransport, ProtocolError, RealHidTransport};
+use crate::protocol::{HidTransport, ProtocolError, RealHidTransport, UsbTopologySnapshot};
 
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+const TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const BATTERY_SETTLE_DELAY: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopologyAction {
+    NoChange,
+    Disconnect,
+    Reconnect,
+}
+
+/// Decides whether the active HID session matches the currently enumerated USB topology.
+fn decide_topology_action(
+    has_device: bool,
+    current_mode: ConnectionMode,
+    active_path: Option<&str>,
+    snapshot: &UsbTopologySnapshot,
+) -> TopologyAction {
+    let expected = snapshot.preferred_mode();
+    if expected == ConnectionMode::Disconnected {
+        return if has_device || current_mode != ConnectionMode::Disconnected {
+            TopologyAction::Disconnect
+        } else {
+            TopologyAction::NoChange
+        };
+    }
+
+    if !has_device || current_mode != expected {
+        return TopologyAction::Reconnect;
+    }
+
+    if active_path.is_some_and(|path| !snapshot.contains_path(expected, path)) {
+        return TopologyAction::Reconnect;
+    }
+
+    TopologyAction::NoChange
+}
 
 /// Commands sent from the UI thread to the background device worker.
 #[derive(Debug, Clone)]
@@ -177,6 +213,18 @@ pub fn spawn_device_worker(
         .battery_poll_secs
         .clamp(MIN_BATTERY_POLL_SECS, MAX_BATTERY_POLL_SECS);
 
+    let manifest_event_tx = event_tx.clone();
+    let manifest_egui_ctx = egui_ctx.clone();
+    let _ = thread::Builder::new()
+        .name("as-r6-manifest-fetch".to_owned())
+        .spawn(move || {
+            if let Ok(manifest) = fetch_r6_manifest() {
+                let _ =
+                    manifest_event_tx.send(WorkerEvent::OnlineManifestLoaded(Box::new(manifest)));
+                manifest_egui_ctx.request_repaint();
+            }
+        });
+
     let join_handle = thread::Builder::new()
         .name("as-r6-device-worker".to_owned())
         .spawn(move || {
@@ -225,6 +273,8 @@ fn demo_initial_macros() -> BTreeMap<u16, Vec<MacroEvent>> {
 
 struct DeviceWorker<T: HidTransport, E: FnMut(WorkerEvent)> {
     device: Option<R6Device<T>>,
+    active_device_path: Option<String>,
+    hid_api: Option<hidapi::HidApi>,
     state: MouseState,
     demo_mode: bool,
     demo_profiles: [MouseState; MAX_PROFILES as usize],
@@ -232,6 +282,9 @@ struct DeviceWorker<T: HidTransport, E: FnMut(WorkerEvent)> {
     poll_interval: Duration,
     last_battery_poll: Instant,
     last_reconnect_attempt: Instant,
+    last_topology_check: Instant,
+    pending_battery_confirm_at: Option<Instant>,
+    last_failed_topology: Option<UsbTopologySnapshot>,
     emit: E,
 }
 
@@ -246,6 +299,8 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
         let now = Instant::now();
         Self {
             device: None,
+            active_device_path: None,
+            hid_api: hidapi::HidApi::new().ok(),
             state: MouseState::default(),
             demo_mode: false,
             demo_profiles,
@@ -253,15 +308,15 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
             poll_interval: Duration::from_secs(poll_secs),
             last_battery_poll: now,
             last_reconnect_attempt: now - RECONNECT_INTERVAL,
+            last_topology_check: now,
+            pending_battery_confirm_at: None,
+            last_failed_topology: None,
             emit,
         }
     }
 
     fn run_loop(&mut self, cmd_rx: &Receiver<WorkerCommand>) {
         self.try_connect_and_hydrate();
-        if let Ok(manifest) = fetch_r6_manifest() {
-            (self.emit)(WorkerEvent::OnlineManifestLoaded(Box::new(manifest)));
-        }
 
         loop {
             match cmd_rx.recv_timeout(COMMAND_POLL_INTERVAL) {
@@ -282,32 +337,89 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
         }
     }
 
+    fn scan_topology(&mut self) -> Option<UsbTopologySnapshot> {
+        if let Some(api) = self.hid_api.as_mut() {
+            RealHidTransport::scan_usb_topology(api).ok()
+        } else {
+            RealHidTransport::enumerate_devices()
+                .ok()
+                .map(|summaries| UsbTopologySnapshot::from_summaries(&summaries))
+        }
+    }
+
+    fn reconcile_usb_topology(&mut self, now: Instant) -> bool {
+        let Some(snapshot) = self.scan_topology() else {
+            return false;
+        };
+
+        match decide_topology_action(
+            self.device.is_some(),
+            self.state.connection_mode,
+            self.active_device_path.as_deref(),
+            &snapshot,
+        ) {
+            TopologyAction::NoChange => {
+                self.last_failed_topology = None;
+                false
+            }
+            TopologyAction::Disconnect => {
+                self.clear_active_device();
+                self.last_failed_topology = None;
+                self.reset_to_disconnected();
+                true
+            }
+            TopologyAction::Reconnect => {
+                if self.device.is_none()
+                    && self.last_failed_topology.as_ref() == Some(&snapshot)
+                    && now.duration_since(self.last_reconnect_attempt) < RECONNECT_INTERVAL
+                {
+                    return false;
+                }
+
+                self.clear_active_device();
+                self.try_connect_and_hydrate();
+                if self.device.is_none() {
+                    self.last_failed_topology = Some(snapshot);
+                } else {
+                    self.last_failed_topology = None;
+                }
+                true
+            }
+        }
+    }
+
     fn try_connect_and_hydrate(&mut self) {
         self.last_reconnect_attempt = Instant::now();
         match R6DeviceManager::connect() {
             Ok((mut dev, mode)) => match R6DeviceManager::load_state(&mut dev, mode) {
                 Ok(loaded) => {
+                    let path = dev.transport().summary().path.clone();
+                    let now = Instant::now();
                     self.state = merge_loaded_state(&self.state, loaded);
                     self.device = Some(dev);
-                    self.last_battery_poll = Instant::now();
+                    self.active_device_path = Some(path);
+                    self.last_battery_poll = now;
+                    self.pending_battery_confirm_at =
+                        (!self.state.mouse_asleep).then(|| now + BATTERY_SETTLE_DELAY);
+                    self.last_failed_topology = None;
                     self.emit_state();
                 }
                 Err(err) => {
-                    self.device = None;
+                    self.clear_active_device();
                     self.reset_to_disconnected();
                     (self.emit)(WorkerEvent::Error(err.to_string()));
                 }
             },
             Err(ProtocolError::DeviceNotFound) => {
-                if self.device.is_some()
-                    || self.state.connection_mode != ConnectionMode::Disconnected
-                {
-                    self.device = None;
+                let was_connected = self.device.is_some()
+                    || self.state.connection_mode != ConnectionMode::Disconnected;
+                self.clear_active_device();
+                if was_connected {
                     self.reset_to_disconnected();
                 }
             }
             Err(err) => {
-                self.device = None;
+                self.clear_active_device();
                 self.reset_to_disconnected();
                 (self.emit)(WorkerEvent::Error(err.to_string()));
             }
@@ -320,6 +432,13 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
         }
 
         let now = Instant::now();
+        if now.duration_since(self.last_topology_check) >= TOPOLOGY_POLL_INTERVAL {
+            self.last_topology_check = now;
+            if self.reconcile_usb_topology(now) {
+                return;
+            }
+        }
+
         if self.device.is_none() {
             if now.duration_since(self.last_reconnect_attempt) >= RECONNECT_INTERVAL {
                 self.try_connect_and_hydrate();
@@ -336,15 +455,13 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
 
         if self.state.connection_mode == ConnectionMode::Disconnected {
             if now.duration_since(self.last_reconnect_attempt) >= RECONNECT_INTERVAL {
-                self.device = None;
+                self.clear_active_device();
                 self.try_connect_and_hydrate();
             }
             return;
         }
 
-        if now.duration_since(self.last_battery_poll) >= self.poll_interval {
-            self.poll_battery_real();
-        }
+        self.tick_battery_confirmation_or_poll(now);
     }
 
     fn poll_battery_real(&mut self) {
@@ -357,23 +474,38 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
                 if self.demo_mode {
                     self.emit_state();
                 } else {
-                    self.device = None;
+                    self.clear_active_device();
+                    self.last_failed_topology = None;
                     self.try_connect_and_hydrate();
                 }
             }
             WorkerCommand::RefreshTelemetry => {
                 if self.demo_mode {
                     self.emit_state();
-                } else if self.device.is_some()
+                    return;
+                }
+                let now = Instant::now();
+                self.last_topology_check = now;
+                if self.reconcile_usb_topology(now) {
+                    return;
+                }
+                if self.device.is_some()
                     && matches!(
                         self.state.connection_mode,
                         ConnectionMode::Wired | ConnectionMode::Wireless8K
                     )
                 {
+                    self.pending_battery_confirm_at = None;
                     self.poll_battery_real();
                 } else {
                     self.try_connect_and_hydrate();
                 }
+            }
+            WorkerCommand::EnableDemoMode(false) => {
+                self.demo_mode = false;
+                self.clear_active_device();
+                self.last_failed_topology = None;
+                self.try_connect_and_hydrate();
             }
             WorkerCommand::CheckOnlineFirmware => match fetch_r6_manifest() {
                 Ok(manifest) => {
@@ -410,7 +542,7 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
 
     fn run_mouse_dfu(&mut self, source: FirmwareSource) {
         // Release active HID interface before entering bootloader 0xB021.
-        self.device = None;
+        self.clear_active_device();
         (self.emit)(WorkerEvent::DfuProgress(DfuProgress {
             mcu_label: "Mouse".to_owned(),
             phase: DfuPhase::Downloading,
@@ -453,7 +585,7 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
 
     fn run_receiver_dfu(&mut self, source: FirmwareSource) {
         // Release active HID interface before entering bootloader 0xB022.
-        self.device = None;
+        self.clear_active_device();
         (self.emit)(WorkerEvent::DfuProgress(DfuProgress {
             mcu_label: "8K Receiver MCU0 (AT405)".to_owned(),
             phase: DfuPhase::Downloading,
@@ -505,9 +637,24 @@ impl<T: HidTransport, E: FnMut(WorkerEvent)> DeviceWorker<T, E> {
         (self.emit)(WorkerEvent::StateUpdated(Box::new(self.state.clone())));
     }
 
+    fn clear_active_device(&mut self) {
+        self.device = None;
+        self.active_device_path = None;
+        self.pending_battery_confirm_at = None;
+    }
+
     fn reset_to_disconnected(&mut self) {
         self.state = MouseState::default();
         self.emit_state();
+    }
+
+    fn tick_battery_confirmation_or_poll(&mut self, now: Instant) {
+        if matches!(self.pending_battery_confirm_at, Some(confirm_at) if now >= confirm_at) {
+            self.pending_battery_confirm_at = None;
+            self.poll_battery_with_device();
+        } else if now.duration_since(self.last_battery_poll) >= self.poll_interval {
+            self.poll_battery_with_device();
+        }
     }
 
     fn probe_sleeping_mouse(&mut self, now: Instant) {
@@ -520,22 +667,24 @@ impl<T: HidTransport, E: FnMut(WorkerEvent)> DeviceWorker<T, E> {
                 Ok(loaded) => {
                     self.state = merge_loaded_state(&self.state, loaded);
                     self.last_battery_poll = now;
+                    self.pending_battery_confirm_at =
+                        (!self.state.mouse_asleep).then(|| now + BATTERY_SETTLE_DELAY);
                     self.emit_state();
                 }
                 Err(ProtocolError::Hid(_)) => {
-                    self.device = None;
+                    self.clear_active_device();
                     self.reset_to_disconnected();
                 }
                 Err(_) => {}
             },
             Err(ProtocolError::Hid(_)) => {
-                self.device = None;
+                self.clear_active_device();
                 self.reset_to_disconnected();
             }
             Err(ProtocolError::DeviceBusyTimeout { .. }) => {}
             Err(_) => {
                 if matches!(dev.get_dongle_fw_version(), Err(ProtocolError::Hid(_))) {
-                    self.device = None;
+                    self.clear_active_device();
                     self.reset_to_disconnected();
                 }
             }
@@ -543,7 +692,8 @@ impl<T: HidTransport, E: FnMut(WorkerEvent)> DeviceWorker<T, E> {
     }
 
     fn poll_battery_with_device(&mut self) {
-        self.last_battery_poll = Instant::now();
+        let now = Instant::now();
+        self.last_battery_poll = now;
         let Some(dev) = self.device.as_mut() else {
             return;
         };
@@ -555,14 +705,17 @@ impl<T: HidTransport, E: FnMut(WorkerEvent)> DeviceWorker<T, E> {
                     match R6DeviceManager::load_state(dev, self.state.connection_mode) {
                         Ok(loaded) => {
                             self.state = merge_loaded_state(&self.state, loaded);
+                            self.pending_battery_confirm_at =
+                                (!self.state.mouse_asleep).then(|| now + BATTERY_SETTLE_DELAY);
                             self.emit_state();
                         }
                         Err(ProtocolError::Hid(_)) => {
-                            self.device = None;
+                            self.clear_active_device();
                             self.reset_to_disconnected();
                         }
                         Err(_) => {
                             self.state.battery = Some(bat);
+                            self.pending_battery_confirm_at = Some(now + BATTERY_SETTLE_DELAY);
                             self.emit_state();
                         }
                     }
@@ -572,7 +725,7 @@ impl<T: HidTransport, E: FnMut(WorkerEvent)> DeviceWorker<T, E> {
                 }
             }
             Err(ProtocolError::Hid(_)) => {
-                self.device = None;
+                self.clear_active_device();
                 self.reset_to_disconnected();
             }
             Err(ProtocolError::DeviceBusyTimeout { .. })
@@ -581,14 +734,15 @@ impl<T: HidTransport, E: FnMut(WorkerEvent)> DeviceWorker<T, E> {
                 if dev.get_dongle_fw_version().is_ok() {
                     self.state.mouse_asleep = true;
                     self.state.battery = None;
+                    self.pending_battery_confirm_at = None;
                     self.emit_state();
                 } else {
-                    self.device = None;
+                    self.clear_active_device();
                     self.reset_to_disconnected();
                 }
             }
             Err(err) => {
-                self.device = None;
+                self.clear_active_device();
                 self.reset_to_disconnected();
                 (self.emit)(WorkerEvent::Error(err.to_string()));
             }
@@ -629,8 +783,10 @@ impl<T: HidTransport, E: FnMut(WorkerEvent)> DeviceWorker<T, E> {
                             return;
                         }
                     }
+                    self.clear_active_device();
                     self.reset_to_disconnected();
                 } else {
+                    self.clear_active_device();
                     self.reset_to_disconnected();
                 }
             }
@@ -1026,6 +1182,8 @@ mod tests {
         });
         let mut worker: DeviceWorker<MockHidTransport, _> = DeviceWorker {
             device: None,
+            active_device_path: None,
+            hid_api: None,
             state: MouseState::default(),
             demo_mode: false,
             demo_profiles,
@@ -1033,6 +1191,9 @@ mod tests {
             poll_interval: Duration::from_secs(15),
             last_battery_poll: Instant::now(),
             last_reconnect_attempt: Instant::now(),
+            last_topology_check: Instant::now(),
+            pending_battery_confirm_at: None,
+            last_failed_topology: None,
             emit: move |evt| {
                 let _ = tx.send(evt);
             },
@@ -1084,6 +1245,8 @@ mod tests {
         let demo_profiles = std::array::from_fn(|_| demo_initial_state());
         let mut worker = DeviceWorker {
             device: Some(dev),
+            active_device_path: None,
+            hid_api: None,
             state: MouseState {
                 connection_mode: ConnectionMode::Wireless8K,
                 ..MouseState::default()
@@ -1094,6 +1257,9 @@ mod tests {
             poll_interval: Duration::from_secs(15),
             last_battery_poll: Instant::now(),
             last_reconnect_attempt: Instant::now(),
+            last_topology_check: Instant::now(),
+            pending_battery_confirm_at: None,
+            last_failed_topology: None,
             emit: |evt| emitted.push(evt),
         };
 
@@ -1143,6 +1309,8 @@ mod tests {
         let demo_profiles = std::array::from_fn(|_| demo_initial_state());
         let mut worker = DeviceWorker {
             device: Some(dev),
+            active_device_path: None,
+            hid_api: None,
             state: MouseState {
                 connection_mode: ConnectionMode::Wireless8K,
                 mouse_asleep: false,
@@ -1159,6 +1327,9 @@ mod tests {
             poll_interval: Duration::from_secs(15),
             last_battery_poll: Instant::now(),
             last_reconnect_attempt: Instant::now(),
+            last_topology_check: Instant::now(),
+            pending_battery_confirm_at: None,
+            last_failed_topology: None,
             emit: |evt| emitted.push(evt),
         };
 
@@ -1212,6 +1383,8 @@ mod tests {
         let demo_profiles = std::array::from_fn(|_| demo_initial_state());
         let mut worker = DeviceWorker {
             device: Some(dev),
+            active_device_path: Some("dongle-path".to_owned()),
+            hid_api: None,
             state: MouseState {
                 connection_mode: ConnectionMode::Wireless8K,
                 mouse_asleep: true,
@@ -1223,6 +1396,9 @@ mod tests {
             poll_interval: Duration::from_secs(15),
             last_battery_poll: Instant::now(),
             last_reconnect_attempt: Instant::now() - RECONNECT_INTERVAL,
+            last_topology_check: Instant::now(),
+            pending_battery_confirm_at: None,
+            last_failed_topology: None,
             emit: move |evt| {
                 let _ = tx.send(evt);
             },
@@ -1240,6 +1416,7 @@ mod tests {
         worker.probe_sleeping_mouse(Instant::now());
         assert!(worker.device.is_some());
         assert!(!worker.state.mouse_asleep);
+        assert!(worker.pending_battery_confirm_at.is_some());
         assert_eq!(worker.state.polling_rate, PollingRate::Hz8000);
         assert_eq!(
             worker.state.battery,
@@ -1258,6 +1435,8 @@ mod tests {
         hw_mode.store(2, Ordering::SeqCst);
         worker.poll_battery_with_device();
         assert!(worker.device.is_none());
+        assert!(worker.active_device_path.is_none());
+        assert!(worker.pending_battery_confirm_at.is_none());
         assert_eq!(worker.state.connection_mode, ConnectionMode::Disconnected);
         let unplug_events: Vec<_> = rx.try_iter().collect();
         assert!(!unplug_events
@@ -1307,5 +1486,190 @@ mod tests {
             Some(FirmwareVersion::from_parts(0, 0, 3, 0))
         );
         assert!(!merged.dongle_led);
+    }
+
+    #[test]
+    fn decide_topology_action_handles_wired_wireless_replug_and_unplug() {
+        let wired_a = r"\\?\hid#vid_373e&pid_0021&mi_02#a";
+        let wired_b = r"\\?\hid#vid_373e&pid_0021&mi_02#b";
+        let dongle_a = r"\\?\hid#vid_373e&pid_0022&mi_02#a";
+        let dongle_b = r"\\?\hid#vid_373e&pid_0022&mi_02#b";
+
+        let empty = UsbTopologySnapshot::default();
+        let wired_only = UsbTopologySnapshot {
+            wired_paths: vec![wired_a.to_owned()],
+            dongle_paths: Vec::new(),
+        };
+        let wired_moved = UsbTopologySnapshot {
+            wired_paths: vec![wired_b.to_owned()],
+            dongle_paths: Vec::new(),
+        };
+        let dongle_only = UsbTopologySnapshot {
+            wired_paths: Vec::new(),
+            dongle_paths: vec![dongle_a.to_owned()],
+        };
+        let dongle_moved = UsbTopologySnapshot {
+            wired_paths: Vec::new(),
+            dongle_paths: vec![dongle_b.to_owned()],
+        };
+        let both = UsbTopologySnapshot {
+            wired_paths: vec![wired_a.to_owned()],
+            dongle_paths: vec![dongle_a.to_owned()],
+        };
+
+        // Steady-state NoChange cases
+        assert_eq!(
+            decide_topology_action(false, ConnectionMode::Disconnected, None, &empty),
+            TopologyAction::NoChange
+        );
+        assert_eq!(
+            decide_topology_action(true, ConnectionMode::Wired, Some(wired_a), &wired_only),
+            TopologyAction::NoChange
+        );
+        assert_eq!(
+            decide_topology_action(true, ConnectionMode::Wired, Some(wired_a), &both),
+            TopologyAction::NoChange
+        );
+        assert_eq!(
+            decide_topology_action(
+                true,
+                ConnectionMode::Wireless8K,
+                Some(dongle_a),
+                &dongle_only
+            ),
+            TopologyAction::NoChange
+        );
+
+        // Disconnected -> Wired / Wireless8K
+        assert_eq!(
+            decide_topology_action(false, ConnectionMode::Disconnected, None, &wired_only),
+            TopologyAction::Reconnect
+        );
+        assert_eq!(
+            decide_topology_action(false, ConnectionMode::Disconnected, None, &dongle_only),
+            TopologyAction::Reconnect
+        );
+
+        // Wireless8K -> Wired (cable plugged in while dongle remains attached or alone)
+        assert_eq!(
+            decide_topology_action(true, ConnectionMode::Wireless8K, Some(dongle_a), &both),
+            TopologyAction::Reconnect
+        );
+        assert_eq!(
+            decide_topology_action(
+                true,
+                ConnectionMode::Wireless8K,
+                Some(dongle_a),
+                &wired_only
+            ),
+            TopologyAction::Reconnect
+        );
+
+        // Wired -> Wireless8K (cable unplugged while dongle remains attached)
+        assert_eq!(
+            decide_topology_action(true, ConnectionMode::Wired, Some(wired_a), &dongle_only),
+            TopologyAction::Reconnect
+        );
+
+        // Unplug to Disconnected
+        assert_eq!(
+            decide_topology_action(true, ConnectionMode::Wired, Some(wired_a), &empty),
+            TopologyAction::Disconnect
+        );
+        assert_eq!(
+            decide_topology_action(true, ConnectionMode::Wireless8K, Some(dongle_a), &empty),
+            TopologyAction::Disconnect
+        );
+        assert_eq!(
+            decide_topology_action(false, ConnectionMode::Wired, None, &empty),
+            TopologyAction::Disconnect
+        );
+
+        // Port move / HID path change within the same mode
+        assert_eq!(
+            decide_topology_action(true, ConnectionMode::Wired, Some(wired_a), &wired_moved),
+            TopologyAction::Reconnect
+        );
+        assert_eq!(
+            decide_topology_action(
+                true,
+                ConnectionMode::Wireless8K,
+                Some(dongle_a),
+                &dongle_moved
+            ),
+            TopologyAction::Reconnect
+        );
+    }
+
+    #[test]
+    fn pending_battery_confirmation_fires_once_before_poll_interval() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_count_cb = Arc::clone(&poll_count);
+        let transport = MockHidTransport::with_handler(move |req| match (req[3], req[5], req[6]) {
+            (2, 0, 0x83) => {
+                poll_count_cb.fetch_add(1, Ordering::SeqCst);
+                let mut resp = MockHidTransport::ok_response_for(req, &[]);
+                resp[7] = 1;
+                resp[8] = 94;
+                vec![Ok(resp.to_vec())]
+            }
+            _ => panic!("unexpected command: {:02X?}", &req[3..7]),
+        });
+
+        let dev = R6Device::with_delay_ms(transport, 0);
+        let (tx, rx) = mpsc::channel();
+        let demo_profiles = std::array::from_fn(|_| demo_initial_state());
+        let now = Instant::now();
+        let mut worker = DeviceWorker {
+            device: Some(dev),
+            active_device_path: Some("dongle-path".to_owned()),
+            hid_api: None,
+            state: MouseState {
+                connection_mode: ConnectionMode::Wireless8K,
+                mouse_asleep: false,
+                battery: Some(BatteryStatus {
+                    is_charging: false,
+                    percent: 50,
+                }),
+                ..MouseState::default()
+            },
+            demo_mode: false,
+            demo_profiles,
+            demo_macros: BTreeMap::new(),
+            poll_interval: Duration::from_secs(60),
+            last_battery_poll: now,
+            last_reconnect_attempt: now,
+            last_topology_check: now,
+            pending_battery_confirm_at: Some(now),
+            last_failed_topology: None,
+            emit: move |evt| {
+                let _ = tx.send(evt);
+            },
+        };
+
+        worker.tick_battery_confirmation_or_poll(now);
+
+        assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+        assert!(worker.pending_battery_confirm_at.is_none());
+        let expected_battery = BatteryStatus {
+            is_charging: true,
+            percent: 94,
+        };
+        assert_eq!(worker.state.battery, Some(expected_battery));
+        let first_events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(first_events.len(), 1);
+        assert!(matches!(
+            first_events.first(),
+            Some(WorkerEvent::BatteryUpdated(Some(bat))) if *bat == expected_battery
+        ));
+
+        // Second immediate call before poll_interval must not re-poll.
+        worker.tick_battery_confirmation_or_poll(now);
+        worker.tick_battery_confirmation_or_poll(Instant::now());
+        assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+        assert!(rx.try_recv().is_err());
     }
 }

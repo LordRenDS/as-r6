@@ -356,14 +356,7 @@ impl AsR6App {
 
                     if self.state.is_mouse_reachable() {
                         if let Some(bat) = self.state.battery {
-                            let bolt = if bat.is_charging { " ⚡" } else { "" };
-                            let pct = bat.percent.min(100);
-                            theme::badge(
-                                ui,
-                                &format!("{pct}%{bolt}"),
-                                theme::battery_color(pct),
-                                BG_SURFACE_ELEVATED,
-                            );
+                            theme::battery_badge(ui, bat.percent.min(100), bat.is_charging);
                         }
                     }
 
@@ -379,16 +372,6 @@ impl AsR6App {
                         if ui.button(lang_label).clicked() {
                             self.settings.language = next_lang;
                             self.save_settings();
-                        }
-
-                        let mut demo = self.demo_mode;
-                        if theme::pill_button(ui, demo, s.demo_mode)
-                            .on_hover_text(s.demo_mode_hint)
-                            .clicked()
-                        {
-                            demo = !demo;
-                            self.demo_mode = demo;
-                            self.send_cmd(WorkerCommand::EnableDemoMode(demo));
                         }
 
                         if self.state.is_mouse_reachable() {

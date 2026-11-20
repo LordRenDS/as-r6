@@ -442,14 +442,26 @@ fn show_action_params(
                     ui.end_row();
 
                     ui.label(s.fire_count);
-                    ui.add(egui::DragValue::new(&mut view.fire_count).range(1..=255));
+                    theme::numeric_input(
+                        ui,
+                        "btn_fire_count",
+                        &mut view.fire_count,
+                        1..=255,
+                        1,
+                        48.0,
+                        None,
+                    );
                     ui.end_row();
 
                     ui.label(s.fire_delay_ms);
-                    ui.add(
-                        egui::DragValue::new(&mut view.fire_delay_ms)
-                            .range(1..=5000)
-                            .suffix(" ms"),
+                    theme::numeric_input(
+                        ui,
+                        "btn_fire_delay",
+                        &mut view.fire_delay_ms,
+                        1..=5000,
+                        1,
+                        56.0,
+                        Some("ms"),
                     );
                     ui.end_row();
                 });
@@ -519,11 +531,14 @@ fn show_action_params(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(s.dpi_lock_value);
-                    ui.add(
-                        egui::DragValue::new(&mut view.dpi_lock_val)
-                            .range(50..=42_000)
-                            .speed(50.0)
-                            .suffix(" DPI"),
+                    theme::numeric_input(
+                        ui,
+                        "btn_dpi_lock",
+                        &mut view.dpi_lock_val,
+                        50..=42_000,
+                        50,
+                        62.0,
+                        Some("DPI"),
                     );
                 });
             }
@@ -587,7 +602,15 @@ fn show_action_params(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(s.macro_loops_label);
-                    ui.add(egui::DragValue::new(&mut view.macro_loops).range(1..=255));
+                    theme::numeric_input(
+                        ui,
+                        "btn_macro_loops",
+                        &mut view.macro_loops,
+                        1..=255,
+                        1,
+                        48.0,
+                        None,
+                    );
                 });
             }
         }
