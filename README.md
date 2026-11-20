@@ -11,12 +11,12 @@ Designed as a fast, zero-bloat replacement for the stock ~100 MB WinForms/CEF in
 
 ## Features
 
-- **Dashboard**: Wired USB / 8K Wireless / Sleep status overview, battery bar with configurable polling (`5..=300s`), firmware version readout, online update notification, quick profile/DPI/polling switches, and interactive 2.4G receiver pairing guide.
+- **Dashboard**: Wired USB / 8K Wireless / Sleep status overview with dynamic 1-second USB topology hotplug detection (`Wired USB` ↔ `8K Receiver` ↔ `Disconnected`) independent of battery polling (`5..=300s`), post-connect/wake fresh battery confirmation with vector charging indicator, firmware version readout, online update notification, quick profile/DPI/polling switches, and interactive 2.4G receiver pairing guide.
 - **Sensor & DPI (`PAW3950`)**: 1–6 configurable DPI stages (`50..=42000 DPI`, step `50`), independent X/Y DPI mode, per-stage RGB indicator color picker, polling rate (`125`–`8000 Hz`, automatically marking `2000/4000/8000 Hz` as wireless-only when wired), Lift-Off Distance (`0.7 / 1.0 / 2.0 mm`), click debounce (`0..=30 ms`), wireless sleep presets (`15s..30m` or Off), Motion Sync, Angle Snap, Ripple Control, Tracking Mode, and 8K Dongle LED toggle.
 - **Button Remapper**: Remap all 6 physical AttackShark R6 buttons (`Left`, `Right`, `Middle`, `Back`, `Forward`, `DPI Loop`) to mouse clicks, rapid fire-click, keyboard shortcuts, multimedia keys, system power keys, DPI lock, profile cycling, battery indicator, or macro slots.
 - **Macro Editor**: Create, reorder, and edit key down/up, modifier, mouse click, scroll, and millisecond delay steps; save locally in `settings.json` or read/write/delete across onboard mouse slots `1..=29`.
 - **Firmware OTA/DFU**: Safe state-machine flashing with 32-byte XOR-`0x55` payload encoding and byte-for-byte flash verification for Mouse R6 (`0x0021` ↔ `0xB021`) and Dual-MCU 8K Receiver (`0x0022` ↔ `0xB022`).
-- **System & Demo Mode**: Bilingual **Russian / English** interface, JSON profile export/import, profile/factory resets with confirmation, and an offline **Demo Mode** to explore all features without hardware plugged in.
+- **System & Demo Mode**: Bilingual **Russian / English** interface with calibrated Cyrillic/monospace font baseline alignment, clean keyboard/arrow-step numeric inputs (no resize cursor), JSON profile export/import, profile/factory resets with confirmation, and an offline **Demo Mode** toggle in the **System** tab and disconnected banner (rather than the top bar) to explore all features without hardware plugged in.
 
 ---
 
@@ -30,25 +30,25 @@ src/
 ├── autostart.rs            # Windows Registry HKCU\...\Run integration (--minimized)
 ├── tray.rs                 # Dynamic 32x32 RGBA battery icon renderer & Win32 tray menu
 ├── protocol/
-│   ├── mod.rs              # VID/PIDs, MI_02 enumeration, HidTransport & MockHidTransport
+│   ├── mod.rs              # VID/PIDs, MI_02 & USB topology scan, HidTransport & MockHidTransport
 │   ├── commands.rs         # Pure 65-byte HID packet builders, button/macro codecs, parsers
-│   └── device.rs           # Retry/busy-poll state machine, R6Device, R6DeviceManager, MouseState
+│   └── device.rs           # Retry/busy-poll state machine, fresh battery re-read, R6Device, R6DeviceManager, MouseState
 ├── dfu/
 │   ├── mod.rs              # DFU target, phase, progress, and error types
 │   ├── hex_parser.rs       # Strict Intel HEX parser + 32-byte XOR-0x55 packet builder
 │   ├── manifest.rs         # Online env-models.json fetcher & bundled offline R6 .hex images
 │   └── updater.rs          # Mouse & Dual-MCU 8K Receiver DFU orchestrators (HidOpener trait)
 └── ui/
-    ├── mod.rs              # AsR6App (eframe::App), tray polling, minimize-to-tray lifecycle
-    ├── theme.rs            # Minimalist dark theme palette, reusable widgets, Cyrillic font fallback
+    ├── mod.rs              # AsR6App (eframe::App), top status bar, tray polling, minimize-to-tray lifecycle
+    ├── theme.rs            # Dark palette, calibrated Cyrillic/mono fonts, vector bolt & numeric inputs
     ├── i18n.rs             # Bilingual Ru / En localization strings
-    ├── worker.rs           # Non-blocking background HID/DFU/Demo worker thread
-    ├── dashboard.rs        # Device overview, quick controls & 2.4G pairing modal
+    ├── worker.rs           # Background HID/DFU/Demo worker, 1s USB hotplug & battery confirmation
+    ├── dashboard.rs        # Device overview, disconnected Demo shortcut, quick controls & 2.4G pairing modal
     ├── performance.rs      # DPI stages, RGB colors, polling rate, LOD, debounce, sensor flags
     ├── buttons.rs          # Button remapping editor
     ├── macros.rs           # Macro timeline editor & device slot manager
     ├── firmware.rs         # OTA/DFU firmware update UI
-    └── system.rs           # Tray/autostart preferences, JSON export/import, resets
+    └── system.rs           # Tray/autostart preferences, Demo Mode toggle, JSON export/import, resets
 
 assets/
 ├── firmware/R6/            # Verified bundled R6 mouse & 8K receiver .hex recovery images

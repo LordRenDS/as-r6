@@ -35,17 +35,18 @@ pub fn show(
     settings: &mut AppSettings,
     actions: &mut UiActions,
 ) {
-    show_app_prefs_card(ui, ctx.strings, settings, actions);
+    show_app_prefs_card(ui, ctx.strings, settings, ctx.demo_mode, actions);
     ui.add_space(12.0);
     show_backup_card(ui, ctx.strings, ctx.state, actions);
     ui.add_space(12.0);
-    show_danger_card(ui, ctx.strings, ctx.state, view, ctx.demo_mode, actions);
+    show_danger_card(ui, ctx.strings, ctx.state, view, actions);
 }
 
 fn show_app_prefs_card(
     ui: &mut egui::Ui,
     s: &Strings,
     settings: &mut AppSettings,
+    demo_mode: bool,
     actions: &mut UiActions,
 ) {
     theme::card_frame().show(ui, |ui| {
@@ -105,11 +106,21 @@ fn show_app_prefs_card(
                     &mut settings.battery_poll_secs,
                     MIN_BATTERY_POLL_SECS..=MAX_BATTERY_POLL_SECS,
                 )
-                .suffix(" s"),
+                .show_value(false),
+            );
+            let num = theme::numeric_input(
+                ui,
+                "battery_poll_secs",
+                &mut settings.battery_poll_secs,
+                MIN_BATTERY_POLL_SECS..=MAX_BATTERY_POLL_SECS,
+                1,
+                48.0,
+                Some("s"),
             );
             if slider.drag_stopped()
                 || slider.lost_focus()
                 || (slider.changed() && !slider.dragged())
+                || num.committed
             {
                 settings.clamp_fields();
                 actions.send(WorkerCommand::UpdatePollInterval(
@@ -118,6 +129,16 @@ fn show_app_prefs_card(
                 actions.save_settings = true;
             }
         });
+
+        ui.add_space(6.0);
+        let mut demo = demo_mode;
+        if ui
+            .checkbox(&mut demo, s.demo_mode)
+            .on_hover_text(s.demo_mode_hint)
+            .changed()
+        {
+            actions.send(WorkerCommand::EnableDemoMode(demo));
+        }
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -180,7 +201,6 @@ fn show_danger_card(
     s: &Strings,
     state: &MouseState,
     view: &mut SystemViewState,
-    demo_mode: bool,
     actions: &mut UiActions,
 ) {
     let device_ready = state.connection_mode != ConnectionMode::Disconnected;
@@ -198,15 +218,6 @@ fn show_danger_card(
                     view.pending_reset = Some(PendingReset::FactoryReset);
                 }
             });
-
-            let mut demo = demo_mode;
-            if ui
-                .checkbox(&mut demo, s.demo_mode)
-                .on_hover_text(s.demo_mode_hint)
-                .changed()
-            {
-                actions.send(WorkerCommand::EnableDemoMode(demo));
-            }
         });
 
         if let Some(pending) = view.pending_reset {
