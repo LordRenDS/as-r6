@@ -131,6 +131,55 @@ pub struct HidDeviceSummary {
     pub is_bootloader: bool,
 }
 
+/// Observed AttackShark R6 normal-mode USB device presence (`0x0021` / `0x0022`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UsbTopologySnapshot {
+    /// Active HID paths enumerated for the wired mouse (`PID 0x0021`, `MI_02`).
+    pub wired_paths: Vec<String>,
+    /// Active HID paths enumerated for the 8K receiver (`PID 0x0022`, `MI_02`).
+    pub dongle_paths: Vec<String>,
+}
+
+impl UsbTopologySnapshot {
+    /// Collects normal-mode AttackShark R6 device paths from enumerated HID summaries,
+    /// ignoring bootloader PIDs.
+    #[must_use]
+    pub fn from_summaries(summaries: &[HidDeviceSummary]) -> Self {
+        let mut snapshot = Self::default();
+        for s in summaries {
+            match s.pid {
+                PID_R6_WIRED => snapshot.wired_paths.push(s.path.clone()),
+                PID_R6_DONGLE_8K => snapshot.dongle_paths.push(s.path.clone()),
+                _ => {}
+            }
+        }
+        snapshot
+    }
+
+    /// Returns the preferred normal-mode connection based on attached USB interfaces
+    /// (`Wired` > `Wireless8K` > `Disconnected`).
+    #[must_use]
+    pub fn preferred_mode(&self) -> commands::ConnectionMode {
+        if !self.wired_paths.is_empty() {
+            commands::ConnectionMode::Wired
+        } else if !self.dongle_paths.is_empty() {
+            commands::ConnectionMode::Wireless8K
+        } else {
+            commands::ConnectionMode::Disconnected
+        }
+    }
+
+    /// Returns `true` if `path` is present in the snapshot for `mode`.
+    #[must_use]
+    pub fn contains_path(&self, mode: commands::ConnectionMode, path: &str) -> bool {
+        match mode {
+            commands::ConnectionMode::Wired => self.wired_paths.iter().any(|p| p == path),
+            commands::ConnectionMode::Wireless8K => self.dongle_paths.iter().any(|p| p == path),
+            commands::ConnectionMode::Disconnected | commands::ConnectionMode::Mock => false,
+        }
+    }
+}
+
 /// Returns `true` if `pid` is one of the known AttackShark R6 PIDs.
 #[must_use]
 pub const fn is_known_r6_pid(pid: u16) -> bool {
@@ -190,6 +239,38 @@ impl HidTransport for Box<dyn HidTransport> {
     }
 }
 
+fn collect_r6_summaries(api: &HidApi) -> Vec<HidDeviceSummary> {
+    let mut candidates: Vec<(bool, HidDeviceSummary)> = api
+        .device_list()
+        .filter(|info| {
+            if info.vendor_id() != VID_ATTACK_SHARK || !is_known_r6_pid(info.product_id()) {
+                return false;
+            }
+            if is_bootloader_pid(info.product_id()) {
+                return true;
+            }
+            let path_lower = info.path().to_string_lossy().to_ascii_lowercase();
+            path_lower.contains("mi_02") || info.interface_number() == 2
+        })
+        .map(|info| {
+            let is_vendor_page = info.usage_page() >= 0xFF00;
+            let summary = HidDeviceSummary {
+                vid: info.vendor_id(),
+                pid: info.product_id(),
+                path: info.path().to_string_lossy().into_owned(),
+                interface_number: info.interface_number(),
+                product_string: info.product_string().map(str::to_owned),
+                is_bootloader: is_bootloader_pid(info.product_id()),
+            };
+            (is_vendor_page, summary)
+        })
+        .collect();
+
+    // Prefer vendor-defined HID collections (e.g. 0xFF00) before standard mouse/keyboard TLCs.
+    candidates.sort_by_key(|(is_vendor, _)| std::cmp::Reverse(*is_vendor));
+    candidates.into_iter().map(|(_, s)| s).collect()
+}
+
 /// Real USB HID transport backed by `hidapi::HidDevice`.
 pub struct RealHidTransport {
     device: HidDevice,
@@ -206,35 +287,23 @@ impl RealHidTransport {
     /// prioritized.
     pub fn enumerate_devices() -> Result<Vec<HidDeviceSummary>, ProtocolError> {
         let api = HidApi::new()?;
-        let mut candidates: Vec<(bool, HidDeviceSummary)> = api
-            .device_list()
-            .filter(|info| {
-                if info.vendor_id() != VID_ATTACK_SHARK || !is_known_r6_pid(info.product_id()) {
-                    return false;
-                }
-                if is_bootloader_pid(info.product_id()) {
-                    return true;
-                }
-                let path_lower = info.path().to_string_lossy().to_ascii_lowercase();
-                path_lower.contains("mi_02") || info.interface_number() == 2
-            })
-            .map(|info| {
-                let is_vendor_page = info.usage_page() >= 0xFF00;
-                let summary = HidDeviceSummary {
-                    vid: info.vendor_id(),
-                    pid: info.product_id(),
-                    path: info.path().to_string_lossy().into_owned(),
-                    interface_number: info.interface_number(),
-                    product_string: info.product_string().map(str::to_owned),
-                    is_bootloader: is_bootloader_pid(info.product_id()),
-                };
-                (is_vendor_page, summary)
-            })
-            .collect();
+        Ok(collect_r6_summaries(&api))
+    }
 
-        // Prefer vendor-defined HID collections (e.g. 0xFF00) before standard mouse/keyboard TLCs.
-        candidates.sort_by_key(|(is_vendor, _)| std::cmp::Reverse(*is_vendor));
-        Ok(candidates.into_iter().map(|(_, s)| s).collect())
+    /// Refreshes an existing `HidApi` context and enumerates all matching
+    /// AttackShark R6 HID interfaces.
+    pub fn enumerate_devices_with_api(
+        api: &mut HidApi,
+    ) -> Result<Vec<HidDeviceSummary>, ProtocolError> {
+        api.refresh_devices()?;
+        Ok(collect_r6_summaries(api))
+    }
+
+    /// Refreshes `api` and builds a `UsbTopologySnapshot` of attached normal-mode
+    /// AttackShark R6 devices (`0x0021` / `0x0022`).
+    pub fn scan_usb_topology(api: &mut HidApi) -> Result<UsbTopologySnapshot, ProtocolError> {
+        let summaries = Self::enumerate_devices_with_api(api)?;
+        Ok(UsbTopologySnapshot::from_summaries(&summaries))
     }
 
     /// Opens a specific HID interface identified by `summary`.
@@ -564,5 +633,103 @@ mod tests {
         ];
         assert!(descriptor_has_feature_report_len(&desc, 64));
         assert!(!descriptor_has_feature_report_len(&desc, 32));
+    }
+
+    #[test]
+    fn usb_topology_snapshot_prefers_wired_over_dongle_and_tracks_paths() {
+        let make_summary = |pid: u16, path: &str| HidDeviceSummary {
+            vid: VID_ATTACK_SHARK,
+            pid,
+            path: path.to_owned(),
+            interface_number: 2,
+            product_string: None,
+            is_bootloader: is_bootloader_pid(pid),
+        };
+
+        let bl_only = [
+            make_summary(PID_R6_MOUSE_BL, r"\\?\hid#vid_373e&pid_b021"),
+            make_summary(PID_R6_DONGLE_BL, r"\\?\hid#vid_373e&pid_b022"),
+        ];
+        let snap_none = UsbTopologySnapshot::from_summaries(&bl_only);
+        assert!(snap_none.wired_paths.is_empty());
+        assert!(snap_none.dongle_paths.is_empty());
+        assert_eq!(
+            snap_none.preferred_mode(),
+            commands::ConnectionMode::Disconnected
+        );
+        assert!(!snap_none.contains_path(
+            commands::ConnectionMode::Wired,
+            r"\\?\hid#vid_373e&pid_b021"
+        ));
+        assert!(!snap_none.contains_path(
+            commands::ConnectionMode::Wireless8K,
+            r"\\?\hid#vid_373e&pid_b022"
+        ));
+        assert!(!snap_none.contains_path(
+            commands::ConnectionMode::Disconnected,
+            r"\\?\hid#vid_373e&pid_b021"
+        ));
+        assert!(
+            !snap_none.contains_path(commands::ConnectionMode::Mock, r"\\?\hid#vid_373e&pid_b021")
+        );
+
+        let dongle_only = [
+            make_summary(PID_R6_MOUSE_BL, r"\\?\hid#vid_373e&pid_b021"),
+            make_summary(PID_R6_DONGLE_8K, r"\\?\hid#vid_373e&pid_0022&mi_02"),
+        ];
+        let snap_dongle = UsbTopologySnapshot::from_summaries(&dongle_only);
+        assert!(snap_dongle.wired_paths.is_empty());
+        assert_eq!(
+            snap_dongle.dongle_paths,
+            vec![r"\\?\hid#vid_373e&pid_0022&mi_02".to_owned()]
+        );
+        assert_eq!(
+            snap_dongle.preferred_mode(),
+            commands::ConnectionMode::Wireless8K
+        );
+        assert!(snap_dongle.contains_path(
+            commands::ConnectionMode::Wireless8K,
+            r"\\?\hid#vid_373e&pid_0022&mi_02"
+        ));
+        assert!(!snap_dongle.contains_path(
+            commands::ConnectionMode::Wired,
+            r"\\?\hid#vid_373e&pid_0022&mi_02"
+        ));
+
+        let both = [
+            make_summary(PID_R6_DONGLE_8K, r"\\?\hid#vid_373e&pid_0022&mi_02"),
+            make_summary(PID_R6_WIRED, r"\\?\hid#vid_373e&pid_0021&mi_02"),
+            make_summary(PID_R6_DONGLE_BL, r"\\?\hid#vid_373e&pid_b022"),
+        ];
+        let snap_both = UsbTopologySnapshot::from_summaries(&both);
+        assert_eq!(
+            snap_both.wired_paths,
+            vec![r"\\?\hid#vid_373e&pid_0021&mi_02".to_owned()]
+        );
+        assert_eq!(
+            snap_both.dongle_paths,
+            vec![r"\\?\hid#vid_373e&pid_0022&mi_02".to_owned()]
+        );
+        assert_eq!(snap_both.preferred_mode(), commands::ConnectionMode::Wired);
+        assert!(snap_both.contains_path(
+            commands::ConnectionMode::Wired,
+            r"\\?\hid#vid_373e&pid_0021&mi_02"
+        ));
+        assert!(!snap_both.contains_path(
+            commands::ConnectionMode::Wired,
+            r"\\?\hid#vid_373e&pid_0022&mi_02"
+        ));
+        assert!(snap_both.contains_path(
+            commands::ConnectionMode::Wireless8K,
+            r"\\?\hid#vid_373e&pid_0022&mi_02"
+        ));
+        assert!(!snap_both.contains_path(
+            commands::ConnectionMode::Disconnected,
+            r"\\?\hid#vid_373e&pid_0021&mi_02"
+        ));
+        assert!(!snap_both.contains_path(
+            commands::ConnectionMode::Mock,
+            r"\\?\hid#vid_373e&pid_0021&mi_02"
+        ));
     }
 }

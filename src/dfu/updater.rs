@@ -431,7 +431,7 @@ where
             LABEL,
             DfuPhase::Completed,
             100.0,
-            format!("Mouse firmware updated to {fw_ver}"),
+            format!("Mouse firmware updated to {}", fw_ver.format_padded()),
         );
         Ok(fw_ver)
     })();
@@ -623,7 +623,11 @@ where
             LABEL_MCU1,
             DfuPhase::Completed,
             100.0,
-            format!("8K Receiver updated (MCU0: {mcu0_ver}, MCU1: {mcu1_ver})"),
+            format!(
+                "8K Receiver updated (MCU0: {}, MCU1: {})",
+                mcu0_ver.format_padded(),
+                mcu1_ver.format_padded()
+            ),
         );
         Ok((mcu0_ver, mcu1_ver))
     })();
@@ -1177,14 +1181,24 @@ mod tests {
         let mut opener = MockHidOpener::new(hw);
 
         let mut phases = Vec::new();
+        let mut completed_detail = None;
         let fw = update_mouse(&mut opener, &mouse_img, DfuTiming::instant(), |p| {
             if phases.last() != Some(&p.phase) {
                 phases.push(p.phase);
+            }
+            if p.phase == DfuPhase::Completed {
+                completed_detail = Some(p.detail);
             }
         })
         .unwrap();
 
         assert_eq!(fw, FirmwareVersion::from_parts(0, 0, 3, 1));
+        assert!(
+            completed_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("00.00.03.01")),
+            "unexpected completed detail: {completed_detail:?}"
+        );
         assert_eq!(
             phases,
             vec![
@@ -1222,7 +1236,7 @@ mod tests {
         hw.reopen_dongle_as_bl_on_mcu1 = true;
         let mut opener = MockHidOpener::new(hw);
 
-        let mut completed = false;
+        let mut completed_detail = None;
         let (v0, v1) = update_receiver_8k(
             &mut opener,
             &mcu0_img,
@@ -1231,13 +1245,18 @@ mod tests {
             DfuTiming::instant(),
             |p| {
                 if p.phase == DfuPhase::Completed {
-                    completed = true;
+                    completed_detail = Some(p.detail);
                 }
             },
         )
         .unwrap();
 
-        assert!(completed);
+        assert!(
+            completed_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("MCU0: 00.00.03.00, MCU1: 00.00.03.00")),
+            "unexpected completed detail: {completed_detail:?}"
+        );
         assert_eq!(v0, FirmwareVersion::from_parts(0, 0, 3, 0));
         assert_eq!(v1, FirmwareVersion::from_parts(0, 0, 3, 0));
 

@@ -644,7 +644,7 @@ impl<T: HidTransport> R6Device<T> {
             ConnectionMode::Wired | ConnectionMode::Disconnected => {}
         }
 
-        let battery = resilient_read(self.get_battery().map(Some), None)?;
+        let initial_battery = resilient_read(self.get_battery().map(Some), None)?;
         let polling_rate =
             resilient_read(self.get_polling_rate(active_profile), defaults.polling_rate)?;
         let active_dpi_stage = resilient_read(
@@ -681,6 +681,10 @@ impl<T: HidTransport> R6Device<T> {
             )?;
             buttons.insert(button, action);
         }
+
+        // Re-read battery after the full state burst so a freshly sampled reading
+        // replaces any cached post-wake value returned by the initial warm-up query.
+        let battery = resilient_read(self.get_battery().map(Some), initial_battery)?;
 
         Ok(MouseState {
             connection_mode: mode,
@@ -1529,5 +1533,54 @@ mod tests {
             state.buttons.get(&ButtonId::Middle),
             Some(&ButtonAction::BatteryIndicator)
         );
+    }
+
+    #[test]
+    fn read_full_state_prefers_final_fresh_battery_reading_over_initial_cached_value() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let battery_reads = AtomicU8::new(0);
+        let transport = MockHidTransport::with_handler(move |req| {
+            let mut resp = MockHidTransport::ok_response_for(req, &[]);
+            match (req[3], req[5], req[6]) {
+                (2, 0, 0x85) => resp[7] = 1,
+                (2, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 1]),
+                (0, 0, 0x81) | (1, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 0]),
+                (2, 0, 0x83) => {
+                    let idx = battery_reads.fetch_add(1, Ordering::SeqCst);
+                    resp[7] = 0;
+                    resp[8] = if idx == 0 { 51 } else { 49 };
+                }
+                (2, 1, 0x82) => resp[8] = 1,
+                (2, 1, 0x81) => {
+                    resp[8] = 1;
+                    resp[9..13].copy_from_slice(&[0x03, 0x20, 0x03, 0x20]);
+                }
+                (2, 3, 0x80) => {
+                    resp[10] = 1;
+                    resp[11] = 1;
+                    resp[12] = req[8];
+                }
+                _ => {}
+            }
+            vec![Ok(resp.to_vec())]
+        });
+
+        let mut dev = R6Device::with_delay_ms(transport, 0);
+        let state = dev.read_full_state(ConnectionMode::Wireless8K).unwrap();
+        assert_eq!(
+            state.battery,
+            Some(BatteryStatus {
+                is_charging: false,
+                percent: 49,
+            })
+        );
+        let battery_req_count = dev
+            .transport()
+            .sent_reports()
+            .iter()
+            .filter(|r| (r[3], r[5], r[6]) == (2, 0, 0x83))
+            .count();
+        assert_eq!(battery_req_count, 2);
     }
 }
