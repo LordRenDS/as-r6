@@ -4,6 +4,8 @@
 //! decoding overhead), formats localized RU/EN Win32 tooltips safely bounded to
 //! `120` characters, and manages menu/click events via [`TrayController`].
 
+use std::sync::{mpsc, Arc, Mutex, Once};
+
 use thiserror::Error;
 use tray_icon::menu::{
     CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
@@ -483,6 +485,77 @@ pub enum TrayAction {
     Exit,
 }
 
+struct TrayWakeupSink {
+    menu_tx: mpsc::Sender<MenuEvent>,
+    tray_tx: mpsc::Sender<TrayIconEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+struct TrayWakeupHub {
+    sink: Mutex<Option<TrayWakeupSink>>,
+}
+
+impl TrayWakeupHub {
+    const fn new() -> Self {
+        Self {
+            sink: Mutex::new(None),
+        }
+    }
+
+    fn install(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (mpsc::Receiver<MenuEvent>, mpsc::Receiver<TrayIconEvent>) {
+        let (menu_tx, menu_rx) = mpsc::channel();
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let mut guard = self.sink.lock().unwrap_or_else(|err| err.into_inner());
+        *guard = Some(TrayWakeupSink {
+            menu_tx,
+            tray_tx,
+            wake: Arc::new(wake),
+        });
+        (menu_rx, tray_rx)
+    }
+
+    fn clear(&self) {
+        let mut guard = self.sink.lock().unwrap_or_else(|err| err.into_inner());
+        *guard = None;
+    }
+
+    fn dispatch_menu(&self, event: MenuEvent) {
+        let wake = {
+            let guard = self.sink.lock().unwrap_or_else(|err| err.into_inner());
+            guard.as_ref().and_then(|sink| {
+                sink.menu_tx
+                    .send(event)
+                    .ok()
+                    .map(|()| Arc::clone(&sink.wake))
+            })
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    fn dispatch_tray(&self, event: TrayIconEvent) {
+        let wake = {
+            let guard = self.sink.lock().unwrap_or_else(|err| err.into_inner());
+            guard.as_ref().and_then(|sink| {
+                sink.tray_tx
+                    .send(event)
+                    .ok()
+                    .map(|()| Arc::clone(&sink.wake))
+            })
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+static TRAY_WAKEUP_HUB: TrayWakeupHub = TrayWakeupHub::new();
+static TRAY_HANDLERS_INSTALLED: Once = Once::new();
+
 /// Stateful controller owning the native [`TrayIcon`] and its localized [`Menu`].
 pub struct TrayController {
     tray_icon: TrayIcon,
@@ -496,6 +569,16 @@ pub struct TrayController {
     autostart_item: CheckMenuItem,
     exit_item: MenuItem,
     last_snapshot: TrayStateSnapshot,
+    menu_rx: Option<mpsc::Receiver<MenuEvent>>,
+    tray_rx: Option<mpsc::Receiver<TrayIconEvent>>,
+}
+
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        if self.menu_rx.is_some() || self.tray_rx.is_some() {
+            TRAY_WAKEUP_HUB.clear();
+        }
+    }
 }
 
 impl TrayController {
@@ -576,7 +659,33 @@ impl TrayController {
             autostart_item,
             exit_item,
             last_snapshot: initial.clone(),
+            menu_rx: None,
+            tray_rx: None,
         })
+    }
+
+    /// Routes tray icon and context menu events to an internal channel and calls
+    /// `wake` immediately when an event arrives, eliminating timer polling.
+    pub fn install_event_wakeup(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        let (menu_rx, tray_rx) = TRAY_WAKEUP_HUB.install(wake);
+        self.menu_rx = Some(menu_rx);
+        self.tray_rx = Some(tray_rx);
+
+        TRAY_HANDLERS_INSTALLED.call_once(|| {
+            MenuEvent::set_event_handler(Some(|event| {
+                TRAY_WAKEUP_HUB.dispatch_menu(event);
+            }));
+            TrayIconEvent::set_event_handler(Some(|event| {
+                TRAY_WAKEUP_HUB.dispatch_tray(event);
+            }));
+        });
+
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            TRAY_WAKEUP_HUB.dispatch_menu(event);
+        }
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            TRAY_WAKEUP_HUB.dispatch_tray(event);
+        }
     }
 
     /// Updates the tray icon, tooltip, and menu state only if `snapshot` differs from the last applied state.
@@ -637,31 +746,53 @@ impl TrayController {
     /// Polls pending tray menu and tray icon click events without blocking.
     #[must_use]
     pub fn poll_action(&self) -> Option<TrayAction> {
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if let Some(action) = self.map_menu_id(&event.id) {
-                return Some(action);
+        if let Some(rx) = self.menu_rx.as_ref() {
+            while let Ok(event) = rx.try_recv() {
+                if let Some(action) = self.map_menu_id(&event.id) {
+                    return Some(action);
+                }
+            }
+        } else {
+            while let Ok(event) = MenuEvent::receiver().try_recv() {
+                if let Some(action) = self.map_menu_id(&event.id) {
+                    return Some(action);
+                }
             }
         }
 
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if event.id() != self.tray_icon.id() {
-                continue;
-            }
-            match event {
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
+        if let Some(rx) = self.tray_rx.as_ref() {
+            while let Ok(event) = rx.try_recv() {
+                if let Some(action) = self.map_tray_event(event) {
+                    return Some(action);
                 }
-                | TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } => return Some(TrayAction::OpenWindow),
-                _ => {}
+            }
+        } else {
+            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                if let Some(action) = self.map_tray_event(event) {
+                    return Some(action);
+                }
             }
         }
 
         None
+    }
+
+    fn map_tray_event(&self, event: TrayIconEvent) -> Option<TrayAction> {
+        if event.id() != self.tray_icon.id() {
+            return None;
+        }
+        match event {
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            }
+            | TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } => Some(TrayAction::OpenWindow),
+            _ => None,
+        }
     }
 
     /// Returns the most recently applied [`TrayStateSnapshot`].
@@ -853,5 +984,55 @@ mod tests {
         let long_utf8 = "Заряд ⚡ ".repeat(30);
         let truncated = truncate_tooltip(&long_utf8);
         assert_eq!(truncated.chars().count(), MAX_TOOLTIP_CHARS);
+    }
+
+    #[test]
+    fn tray_wakeup_hub_routes_and_reinstalls_across_clear() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tray_icon::TrayIconId;
+
+        let hub = TrayWakeupHub::new();
+        let wakes_1 = Arc::new(AtomicUsize::new(0));
+        let wakes_1_cb = Arc::clone(&wakes_1);
+        let (menu_rx_1, tray_rx_1) = hub.install(move || {
+            wakes_1_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        hub.dispatch_menu(MenuEvent {
+            id: MenuId::new("open"),
+        });
+        hub.dispatch_tray(TrayIconEvent::Click {
+            id: TrayIconId::new("tray"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+        });
+
+        assert_eq!(wakes_1.load(Ordering::SeqCst), 2);
+        assert_eq!(menu_rx_1.try_recv().unwrap().id.as_ref(), "open");
+        assert!(tray_rx_1.try_recv().is_ok());
+
+        // Clearing releases the first sink; subsequent events don't wake sink 1.
+        hub.clear();
+        hub.dispatch_menu(MenuEvent {
+            id: MenuId::new("ignored"),
+        });
+        assert_eq!(wakes_1.load(Ordering::SeqCst), 2);
+        assert!(menu_rx_1.try_recv().is_err());
+
+        // Re-installing (e.g. after eframe recovery) routes to the new sink.
+        let wakes_2 = Arc::new(AtomicUsize::new(0));
+        let wakes_2_cb = Arc::clone(&wakes_2);
+        let (menu_rx_2, _tray_rx_2) = hub.install(move || {
+            wakes_2_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        hub.dispatch_menu(MenuEvent {
+            id: MenuId::new("exit"),
+        });
+        assert_eq!(wakes_1.load(Ordering::SeqCst), 2);
+        assert_eq!(wakes_2.load(Ordering::SeqCst), 1);
+        assert_eq!(menu_rx_2.try_recv().unwrap().id.as_ref(), "exit");
     }
 }

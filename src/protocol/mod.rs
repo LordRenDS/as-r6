@@ -295,7 +295,8 @@ impl RealHidTransport {
     pub fn enumerate_devices_with_api(
         api: &mut HidApi,
     ) -> Result<Vec<HidDeviceSummary>, ProtocolError> {
-        api.refresh_devices()?;
+        api.reset_devices()?;
+        api.add_devices(VID_ATTACK_SHARK, 0)?;
         Ok(collect_r6_summaries(api))
     }
 
