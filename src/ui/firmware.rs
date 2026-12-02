@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32};
 
 use crate::config::Language;
-use crate::dfu::manifest::{parse_version_from_filename, FirmwareSource, R6FirmwareManifest};
+use crate::dfu::manifest::{FirmwareSource, R6FirmwareManifest, parse_version_from_filename};
 use crate::dfu::{DfuPhase, DfuProgress};
 use crate::protocol::commands::{ConnectionMode, FirmwareVersion};
 
@@ -179,15 +179,7 @@ fn show_fw_version_badge(
         return false;
     };
     ui.add_space(6.0);
-    if !tgt.is_newer_than(&cur) {
-        theme::badge(
-            ui,
-            s.fw_up_to_date,
-            STATUS_GREEN,
-            Color32::from_rgb(0x11, 0x2B, 0x1D),
-        );
-        true
-    } else {
+    if tgt.is_newer_than(&cur) {
         theme::badge(
             ui,
             s.update_available,
@@ -195,18 +187,25 @@ fn show_fw_version_badge(
             Color32::from_rgb(0x0E, 0x27, 0x33),
         );
         false
+    } else {
+        theme::badge(
+            ui,
+            s.fw_up_to_date,
+            STATUS_GREEN,
+            Color32::from_rgb(0x11, 0x2B, 0x1D),
+        );
+        true
     }
 }
 
 fn show_hex_picker(ui: &mut egui::Ui, button_label: &str, path: &mut Option<PathBuf>, s: &Strings) {
     ui.horizontal(|ui| {
-        if ui.button(button_label).clicked() {
-            if let Some(picked) = rfd::FileDialog::new()
+        if ui.button(button_label).clicked()
+            && let Some(picked) = rfd::FileDialog::new()
                 .add_filter("Intel HEX", &["hex"])
                 .pick_file()
-            {
-                *path = Some(picked);
-            }
+        {
+            *path = Some(picked);
         }
         theme::muted_label(ui, &display_path_name(path.as_deref(), s));
     });

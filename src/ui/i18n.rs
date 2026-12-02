@@ -212,8 +212,7 @@ const RU_STRINGS: Strings = Strings {
     mouse_fw: "Мышь (MCU)",
     dongle_fw: "8K Ресивер",
     update_available: "Доступно обновление",
-    mouse_sleeping_banner:
-        "8K ресивер подключён. Мышь в режиме сна — подвиньте или нажмите кнопку мыши для синхронизации настроек.",
+    mouse_sleeping_banner: "8K ресивер подключён. Мышь в режиме сна — подвиньте или нажмите кнопку мыши для синхронизации настроек.",
     mouse_asleep_short: "Спит (подвиньте мышь)",
     quick_controls: "Быстрые настройки",
     active_profile: "Активный профиль",
@@ -228,8 +227,7 @@ const RU_STRINGS: Strings = Strings {
     start_pairing: "Начать сопряжение",
     check_pairing: "Проверить статус",
     close: "Закрыть",
-    disconnected_banner:
-        "Устройство не обнаружено. Подключите мышь/8K ресивер или включите Демо-режим.",
+    disconnected_banner: "Устройство не обнаружено. Подключите мышь/8K ресивер или включите Демо-режим.",
 
     dpi_stages_title: "Ступени DPI и цвета",
     stage_count: "Число ступеней",
@@ -327,12 +325,10 @@ const RU_STRINGS: Strings = Strings {
     fw_no_file_selected: "Файл не выбран",
     fw_wired_hint: "Для прошивки мыши подключите её напрямую по USB-кабелю (PID 0x0021).",
     fw_receiver_hint: "Не отключайте 8K ресивер во время обновления.",
-    fw_local_receiver_note:
-        "Для 8K ресивера требуются два .hex файла из комплекта (AT405 + 820 RF).",
+    fw_local_receiver_note: "Для 8K ресивера требуются два .hex файла из комплекта (AT405 + 820 RF).",
     fw_up_to_date: "✓ Актуальная версия установлена",
     fw_reinstall: "Переустановить прошивку",
-    fw_checking_hint:
-        "Нажмите «Проверить обновления», чтобы узнать актуальные версии с сервера.",
+    fw_checking_hint: "Нажмите «Проверить обновления», чтобы узнать актуальные версии с сервера.",
     fw_progress_title: "Ход обновления DFU",
     fw_demo_blocked: "Отключите Демо-режим для прошивки реального устройства.",
 
@@ -384,8 +380,7 @@ const EN_STRINGS: Strings = Strings {
     mouse_fw: "Mouse (MCU)",
     dongle_fw: "8K Receiver",
     update_available: "Update Available",
-    mouse_sleeping_banner:
-        "8K receiver is connected. Mouse is asleep — move or click the mouse to sync settings.",
+    mouse_sleeping_banner: "8K receiver is connected. Mouse is asleep — move or click the mouse to sync settings.",
     mouse_asleep_short: "Asleep (move mouse)",
     quick_controls: "Quick Controls",
     active_profile: "Active Profile",
@@ -400,8 +395,7 @@ const EN_STRINGS: Strings = Strings {
     start_pairing: "Start Pairing",
     check_pairing: "Check Status",
     close: "Close",
-    disconnected_banner:
-        "No device detected. Connect your R6 mouse/8K receiver or enable Demo Mode.",
+    disconnected_banner: "No device detected. Connect your R6 mouse/8K receiver or enable Demo Mode.",
 
     dpi_stages_title: "DPI Stages & Colors",
     stage_count: "Stage Count",

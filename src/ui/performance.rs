@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32};
 
 use crate::config::Language;
 use crate::protocol::commands::{
-    ConnectionMode, DpiStage, Lod, PollingRate, MAX_DPI_STAGES, SLEEP_TIME_DISABLED,
+    ConnectionMode, DpiStage, Lod, MAX_DPI_STAGES, PollingRate, SLEEP_TIME_DISABLED,
 };
 use crate::protocol::device::MouseState;
 
@@ -46,7 +46,7 @@ impl PerformanceViewState {
             || self.synced_mode != state.connection_mode
             || !self.dirty_dpi
         {
-            self.draft_stages = state.dpi_stages.clone();
+            self.draft_stages.clone_from(&state.dpi_stages);
             self.draft_debounce_ms = state.debounce_ms;
             self.synced_profile = state.active_profile;
             self.synced_mode = state.connection_mode;

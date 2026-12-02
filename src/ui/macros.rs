@@ -3,9 +3,9 @@
 use eframe::egui;
 
 use crate::config::{AppSettings, Language, SavedMacro};
-use crate::protocol::commands::{encode_macro_events, ConnectionMode, MacroEvent, MAX_MACRO_SLOTS};
+use crate::protocol::commands::{ConnectionMode, MAX_MACRO_SLOTS, MacroEvent, encode_macro_events};
 
-use super::i18n::{hid_key_name, mouse_code_name, Strings, HID_KEY_CHOICES};
+use super::i18n::{HID_KEY_CHOICES, Strings, hid_key_name, mouse_code_name};
 use super::theme::{self, ACCENT_CYAN};
 use super::worker::WorkerCommand;
 use super::{UiActions, ViewContext};
@@ -200,8 +200,8 @@ fn show_slot_sidebar(
                     );
                     if theme::pill_button(ui, selected, &label).clicked() {
                         view.active_slot = saved.id;
-                        view.draft_name = saved.name.clone();
-                        view.draft_events = saved.events.clone();
+                        view.draft_name.clone_from(&saved.name);
+                        view.draft_events.clone_from(&saved.events);
                     }
                 }
             });
@@ -286,7 +286,7 @@ fn show_sequence_editor(
                                     );
                                 }
                                 other => {
-                                    ui.label(format_macro_event(other, lang));
+                                    ui.label(format_macro_event(*other, lang));
                                 }
                             }
 
@@ -453,8 +453,8 @@ fn upsert_saved_macro(settings: &mut AppSettings, id: u16, name: &str, events: &
     }
 }
 
-fn format_macro_event(event: &MacroEvent, lang: Language) -> String {
-    match *event {
+fn format_macro_event(event: MacroEvent, lang: Language) -> String {
+    match event {
         MacroEvent::KeyDown(key) => format!("Key ↓  {}", hid_key_name(key)),
         MacroEvent::KeyUp(key) => format!("Key ↑  {}", hid_key_name(key)),
         MacroEvent::ModifierDown(bit) => {

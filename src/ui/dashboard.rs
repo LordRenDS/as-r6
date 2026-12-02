@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, Vec2};
 
 use crate::config::Language;
 use crate::dfu::manifest::R6FirmwareManifest;
-use crate::protocol::commands::{ConnectionMode, FirmwareVersion, PollingRate, MAX_PROFILES};
+use crate::protocol::commands::{ConnectionMode, FirmwareVersion, MAX_PROFILES, PollingRate};
 use crate::protocol::device::MouseState;
 
 use super::i18n::Strings;

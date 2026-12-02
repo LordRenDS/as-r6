@@ -10,13 +10,13 @@ pub mod system;
 pub mod theme;
 pub mod worker;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{self, Color32, Margin, Stroke};
 
 use crate::autostart;
-use crate::config::{save_default, AppSettings, Language};
+use crate::config::{AppSettings, Language, save_default};
 use crate::dfu::manifest::R6FirmwareManifest;
 use crate::dfu::{DfuPhase, DfuProgress};
 use crate::protocol::commands::{ConnectionMode, MAX_PROFILES};
@@ -34,7 +34,7 @@ use self::theme::{
     ACCENT_CRIMSON, ACCENT_CYAN, BG_CANVAS, BG_SURFACE, BG_SURFACE_ELEVATED, BORDER_SUBTLE,
     STATUS_AMBER, STATUS_GREEN, TEXT_MUTED, TEXT_PRIMARY,
 };
-use self::worker::{spawn_device_worker, WorkerCommand, WorkerEvent, WorkerHandle};
+use self::worker::{WorkerCommand, WorkerEvent, WorkerHandle, spawn_device_worker};
 
 /// Primary navigation sections in the AttackShark R6 desktop utility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -234,10 +234,10 @@ impl AsR6App {
 
     fn sync_tray(&mut self) {
         let snapshot = self.tray_snapshot();
-        if let Some(tray) = self.tray.as_mut() {
-            if let Err(err) = tray.update(&snapshot) {
-                tracing::warn!("tray update failed: {err}");
-            }
+        if let Some(tray) = self.tray.as_mut()
+            && let Err(err) = tray.update(&snapshot)
+        {
+            tracing::warn!("tray update failed: {err}");
         }
     }
 
@@ -383,10 +383,10 @@ impl AsR6App {
                         BG_SURFACE_ELEVATED,
                     );
 
-                    if self.state.is_mouse_reachable() {
-                        if let Some(bat) = self.state.battery {
-                            theme::battery_badge(ui, bat.percent.min(100), bat.is_charging);
-                        }
+                    if self.state.is_mouse_reachable()
+                        && let Some(bat) = self.state.battery
+                    {
+                        theme::battery_badge(ui, bat.percent.min(100), bat.is_charging);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -471,7 +471,7 @@ impl AsR6App {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(
-                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        egui::RichText::new(crate::app_version_label())
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );

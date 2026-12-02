@@ -5,15 +5,15 @@
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use as_r6::autostart;
-use as_r6::config::{default_config_dir, load_default, save_default, CliArgs};
+use as_r6::config::{AppSettings, CliArgs, default_config_dir, load_default, save_default};
 use as_r6::protocol::device::MouseState;
 use as_r6::tray::TrayController;
-use as_r6::ui::{build_tray_snapshot, AsR6App};
+use as_r6::ui::{AsR6App, build_tray_snapshot};
 use eframe::egui;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icons/Device.png");
@@ -54,9 +54,7 @@ fn append_runtime_log(message: &str) {
         return;
     }
     let path = dir.join(RUNTIME_LOG_FILE);
-    let too_large = std::fs::metadata(&path)
-        .map(|meta| meta.len() > MAX_LOG_BYTES)
-        .unwrap_or(false);
+    let too_large = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES);
 
     let mut opts = OpenOptions::new();
     opts.create(true).write(true);
@@ -71,18 +69,17 @@ fn append_runtime_log(message: &str) {
     };
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let _ = writeln!(file, "[{ts}] {message}");
 }
 
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "<unknown>".to_owned());
+        let loc = info.location().map_or_else(
+            || "<unknown>".to_owned(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
         let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
             (*s).to_owned()
         } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -124,14 +121,14 @@ fn main() -> eframe::Result {
     let cli = CliArgs::from_env();
     let mut settings = load_default().unwrap_or_else(|err| {
         tracing::warn!("failed to load settings.json, using defaults: {err}");
-        Default::default()
+        AppSettings::default()
     });
 
-    if let Ok(os_autostart) = autostart::is_autostart_enabled() {
-        if os_autostart != settings.autostart {
-            settings.autostart = os_autostart;
-            let _ = save_default(&settings);
-        }
+    if let Ok(os_autostart) = autostart::is_autostart_enabled()
+        && os_autostart != settings.autostart
+    {
+        settings.autostart = os_autostart;
+        let _ = save_default(&settings);
     }
 
     let app_icon = eframe::icon_data::from_png_bytes(APP_ICON_PNG)
