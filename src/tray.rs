@@ -4,7 +4,7 @@
 //! decoding overhead), formats localized RU/EN Win32 tooltips safely bounded to
 //! `120` characters, and manages menu/click events via [`TrayController`].
 
-use std::sync::{mpsc, Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, mpsc};
 
 use thiserror::Error;
 use tray_icon::menu::{
@@ -58,6 +58,7 @@ const COMPACT_ONE_2X7: [u8; 7] = [0b01, 0b11, 0b01, 0b01, 0b01, 0b01, 0b01];
 const COMPACT_ZERO_3X7: [u8; 7] = [0b111, 0b101, 0b101, 0b101, 0b101, 0b101, 0b111];
 
 /// 6x10 charging lightning bolt bitmap (1x resolution for crisp diagonal edges).
+#[allow(clippy::unreadable_literal)]
 const BOLT_6X10: [u8; 10] = [
     0b000111, 0b001110, 0b011100, 0b111110, 0b111111, 0b011111, 0b001110, 0b011100, 0b111000,
     0b110000,
@@ -459,11 +460,7 @@ pub fn format_tray_tooltip(snapshot: &TrayStateSnapshot) -> String {
 }
 
 const fn normalized_profile(profile: u8) -> u8 {
-    if profile < MAX_PROFILES {
-        profile
-    } else {
-        0
-    }
+    if profile < MAX_PROFILES { profile } else { 0 }
 }
 
 /// User actions emitted by the system tray icon or its context menu.
@@ -508,7 +505,10 @@ impl TrayWakeupHub {
     ) -> (mpsc::Receiver<MenuEvent>, mpsc::Receiver<TrayIconEvent>) {
         let (menu_tx, menu_rx) = mpsc::channel();
         let (tray_tx, tray_rx) = mpsc::channel();
-        let mut guard = self.sink.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self
+            .sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(TrayWakeupSink {
             menu_tx,
             tray_tx,
@@ -518,13 +518,19 @@ impl TrayWakeupHub {
     }
 
     fn clear(&self) {
-        let mut guard = self.sink.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self
+            .sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = None;
     }
 
     fn dispatch_menu(&self, event: MenuEvent) {
         let wake = {
-            let guard = self.sink.lock().unwrap_or_else(|err| err.into_inner());
+            let guard = self
+                .sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.as_ref().and_then(|sink| {
                 sink.menu_tx
                     .send(event)
@@ -539,7 +545,10 @@ impl TrayWakeupHub {
 
     fn dispatch_tray(&self, event: TrayIconEvent) {
         let wake = {
-            let guard = self.sink.lock().unwrap_or_else(|err| err.into_inner());
+            let guard = self
+                .sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.as_ref().and_then(|sink| {
                 sink.tray_tx
                     .send(event)
@@ -762,13 +771,13 @@ impl TrayController {
 
         if let Some(rx) = self.tray_rx.as_ref() {
             while let Ok(event) = rx.try_recv() {
-                if let Some(action) = self.map_tray_event(event) {
+                if let Some(action) = self.map_tray_event(&event) {
                     return Some(action);
                 }
             }
         } else {
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                if let Some(action) = self.map_tray_event(event) {
+                if let Some(action) = self.map_tray_event(&event) {
                     return Some(action);
                 }
             }
@@ -777,7 +786,7 @@ impl TrayController {
         None
     }
 
-    fn map_tray_event(&self, event: TrayIconEvent) -> Option<TrayAction> {
+    fn map_tray_event(&self, event: &TrayIconEvent) -> Option<TrayAction> {
         if event.id() != self.tray_icon.id() {
             return None;
         }

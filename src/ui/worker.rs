@@ -9,14 +9,14 @@ use eframe::egui;
 
 use crate::config::{AppSettings, MAX_BATTERY_POLL_SECS, MIN_BATTERY_POLL_SECS};
 use crate::dfu::manifest::{
-    fetch_r6_manifest, load_mouse_image, load_receiver_8k_images, FirmwareSource,
-    R6FirmwareManifest,
+    FirmwareSource, R6FirmwareManifest, fetch_r6_manifest, load_mouse_image,
+    load_receiver_8k_images,
 };
-use crate::dfu::updater::{update_mouse, update_receiver_8k, DfuTiming, RealHidOpener};
+use crate::dfu::updater::{DfuTiming, RealHidOpener, update_mouse, update_receiver_8k};
 use crate::dfu::{DfuPhase, DfuProgress, DfuTarget};
 use crate::protocol::commands::{
     BatteryStatus, ButtonAction, ButtonId, ConnectionMode, DpiStage, FirmwareVersion, Lod,
-    MacroEvent, PollingRate, MAX_PROFILES,
+    MAX_PROFILES, MacroEvent, PollingRate,
 };
 use crate::protocol::device::{MouseState, R6Device, R6DeviceManager};
 use crate::protocol::{HidTransport, ProtocolError, RealHidTransport, UsbTopologySnapshot};
@@ -307,7 +307,7 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
             demo_macros: demo_initial_macros(),
             poll_interval: Duration::from_secs(poll_secs),
             last_battery_poll: now,
-            last_reconnect_attempt: now - RECONNECT_INTERVAL,
+            last_reconnect_attempt: now.checked_sub(RECONNECT_INTERVAL).unwrap_or(now),
             last_topology_check: now,
             pending_battery_confirm_at: None,
             last_failed_topology: None,
@@ -524,7 +524,7 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
                     });
                     return;
                 }
-                self.run_mouse_dfu(source);
+                self.run_mouse_dfu(&source);
             }
             WorkerCommand::StartReceiverDfu(source) => {
                 if self.demo_mode {
@@ -534,13 +534,13 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
                     });
                     return;
                 }
-                self.run_receiver_dfu(source);
+                self.run_receiver_dfu(&source);
             }
             other => self.handle_device_or_demo_command(other),
         }
     }
 
-    fn run_mouse_dfu(&mut self, source: FirmwareSource) {
+    fn run_mouse_dfu(&mut self, source: &FirmwareSource) {
         // Release active HID interface before entering bootloader 0xB021.
         self.clear_active_device();
         (self.emit)(WorkerEvent::DfuProgress(DfuProgress {
@@ -550,7 +550,7 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
             detail: "Loading mouse firmware image...".to_owned(),
         }));
 
-        let (image, _) = match load_mouse_image(&source) {
+        let (image, _) = match load_mouse_image(source) {
             Ok(loaded) => loaded,
             Err(err) => {
                 (self.emit)(WorkerEvent::DfuFailed {
@@ -583,7 +583,7 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
         }
     }
 
-    fn run_receiver_dfu(&mut self, source: FirmwareSource) {
+    fn run_receiver_dfu(&mut self, source: &FirmwareSource) {
         // Release active HID interface before entering bootloader 0xB022.
         self.clear_active_device();
         (self.emit)(WorkerEvent::DfuProgress(DfuProgress {
@@ -593,7 +593,7 @@ impl<E: FnMut(WorkerEvent)> DeviceWorker<RealHidTransport, E> {
             detail: "Loading 8K receiver dual-MCU firmware images...".to_owned(),
         }));
 
-        let (mcu0, mcu1) = match load_receiver_8k_images(&source) {
+        let (mcu0, mcu1) = match load_receiver_8k_images(source) {
             Ok(loaded) => loaded,
             Err(err) => {
                 (self.emit)(WorkerEvent::DfuFailed {
@@ -1346,8 +1346,8 @@ mod tests {
 
     #[test]
     fn wireless_8k_sleeping_wake_probe_reloads_and_hid_error_disconnects() {
-        use std::sync::atomic::{AtomicU8, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering};
 
         // mode 0 = sleeping (busy), mode 1 = awake (OK), mode 2 = unplugged (HidError)
         let hw_mode = Arc::new(AtomicU8::new(0));
@@ -1395,7 +1395,9 @@ mod tests {
             demo_macros: BTreeMap::new(),
             poll_interval: Duration::from_secs(15),
             last_battery_poll: Instant::now(),
-            last_reconnect_attempt: Instant::now() - RECONNECT_INTERVAL,
+            last_reconnect_attempt: Instant::now()
+                .checked_sub(RECONNECT_INTERVAL)
+                .unwrap_or_else(Instant::now),
             last_topology_check: Instant::now(),
             pending_battery_confirm_at: None,
             last_failed_topology: None,
@@ -1439,9 +1441,11 @@ mod tests {
         assert!(worker.pending_battery_confirm_at.is_none());
         assert_eq!(worker.state.connection_mode, ConnectionMode::Disconnected);
         let unplug_events: Vec<_> = rx.try_iter().collect();
-        assert!(!unplug_events
-            .iter()
-            .any(|e| matches!(e, WorkerEvent::Error(_))));
+        assert!(
+            !unplug_events
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::Error(_)))
+        );
         assert!(matches!(
             unplug_events.last(),
             Some(WorkerEvent::StateUpdated(_))
@@ -1603,8 +1607,8 @@ mod tests {
 
     #[test]
     fn pending_battery_confirmation_fires_once_before_poll_interval() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let poll_count = Arc::new(AtomicUsize::new(0));
         let poll_count_cb = Arc::clone(&poll_count);

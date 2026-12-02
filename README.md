@@ -23,9 +23,10 @@ Designed as a fast, zero-bloat replacement for the stock ~100 MB WinForms/CEF in
 ## Architecture
 
 ```text
+build.rs                    # Injects dev git SHA (AS_R6_GIT_SHA) and Windows .exe version/icon resources
 src/
 ├── main.rs                 # GUI entry point, CLI flags (--minimized), tray & native window setup
-├── lib.rs                  # Library root exporting protocol, dfu, tray, autostart, config, ui
+├── lib.rs                  # Library root exporting protocol, dfu, tray, autostart, config, ui, and version labels
 ├── config.rs               # Persistent %APPDATA%\as-r6\settings.json & CLI parser
 ├── autostart.rs            # Windows Registry HKCU\...\Run integration (--minimized)
 ├── tray.rs                 # Dynamic 32x32 RGBA battery icon renderer & Win32 tray menu
@@ -61,7 +62,7 @@ docs/
 
 ## Building & Testing (Windows PowerShell)
 
-Make sure Rust (`cargo` / `rustc`) is configured in your environment:
+Requires **Rust 1.88+** (`edition = "2024"`, declarative `[lints]` with `unsafe_code = "forbid"` + Clippy `pedantic`, and an optimized `[profile.release]` with thin LTO and symbol stripping). Make sure Rust (`cargo` / `rustc`) is configured in your environment:
 
 ```powershell
 $env:RUSTUP_HOME = "D:\Programs\Dev\rustup"

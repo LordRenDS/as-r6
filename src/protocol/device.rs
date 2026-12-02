@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use super::commands::{
     self, BatteryStatus, ButtonAction, ButtonId, ConnectedDeviceIds, ConnectionMode, DpiStage,
-    FirmwareVersion, Lod, MacroEvent, PollingRate, MACRO_GET_CHUNK_MAX, MACRO_SET_CHUNK_MAX,
-    MAX_MACRO_SLOTS,
+    FirmwareVersion, Lod, MACRO_GET_CHUNK_MAX, MACRO_SET_CHUNK_MAX, MAX_MACRO_SLOTS, MacroEvent,
+    PollingRate,
 };
 use super::{
-    HidDeviceSummary, HidTransport, ProtocolError, RealHidTransport, DEFAULT_DELAY_MS,
-    MAX_BUSY_POLLS, MAX_OUTER_RETRIES, PID_R6_DONGLE_8K, PID_R6_WIRED, REPORT_LEN, STATUS_ALT_OK,
+    DEFAULT_DELAY_MS, HidDeviceSummary, HidTransport, MAX_BUSY_POLLS, MAX_OUTER_RETRIES,
+    PID_R6_DONGLE_8K, PID_R6_WIRED, ProtocolError, REPORT_LEN, RealHidTransport, STATUS_ALT_OK,
     STATUS_OK, TARGET_DONGLE_MCU0, TARGET_DONGLE_RF_MCU1, TARGET_MOUSE,
 };
 
@@ -1052,8 +1052,8 @@ fn sleep_if_nonzero(delay_ms: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::mock::MockHidTransport;
     use crate::protocol::REPORT_ID;
+    use crate::protocol::mock::MockHidTransport;
 
     #[test]
     fn retry_polls_busy_responses_up_to_30_times_then_succeeds() {
@@ -1376,7 +1376,9 @@ mod tests {
                 (2, 0, 0x81) => (0..4)
                     .map(|_| Ok(MockHidTransport::status_response(0x00).to_vec()))
                     .collect(),
-                _ => panic!("unexpected command while mouse sleeping: target={target}, cat={cat}, op={op:#04X}"),
+                _ => panic!(
+                    "unexpected command while mouse sleeping: target={target}, cat={cat}, op={op:#04X}"
+                ),
             }
         });
 
@@ -1545,7 +1547,7 @@ mod tests {
             match (req[3], req[5], req[6]) {
                 (2, 0, 0x85) => resp[7] = 1,
                 (2, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 1]),
-                (0, 0, 0x81) | (1, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 0]),
+                (0 | 1, 0, 0x81) => resp[7..11].copy_from_slice(&[0, 0, 3, 0]),
                 (2, 0, 0x83) => {
                     let idx = battery_reads.fetch_add(1, Ordering::SeqCst);
                     resp[7] = 0;

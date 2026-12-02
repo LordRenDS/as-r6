@@ -23,9 +23,10 @@
 ## Архитектура проекта
 
 ```text
+build.rs                    # Подставляет git SHA в dev-сборках (AS_R6_GIT_SHA) и ресурсы версии/иконки Windows .exe
 src/
 ├── main.rs                 # Точка входа GUI, CLI-флаг --minimized, инициализация трея и окна
-├── lib.rs                  # Корень библиотеки: protocol, dfu, tray, autostart, config, ui
+├── lib.rs                  # Корень библиотеки: protocol, dfu, tray, autostart, config, ui и форматирование версии
 ├── config.rs               # Настройки %APPDATA%\as-r6\settings.json и парсер CLI
 ├── autostart.rs            # Интеграция автозапуска Windows HKCU\...\Run (--minimized)
 ├── tray.rs                 # Рендерер 32x32 RGBA-иконки заряда и контекстное меню трея
@@ -61,7 +62,7 @@ docs/
 
 ## Сборка и тестирование (Windows PowerShell)
 
-Убедитесь, что переменные окружения Rust настроены перед вызовом `cargo`:
+Требуется **Rust 1.88+** (`edition = "2024"`, декларативные `[lints]` с `unsafe_code = "forbid"` + Clippy `pedantic` и оптимизированный `[profile.release]` с thin LTO и удалением отладочных символов). Убедитесь, что переменные окружения Rust настроены перед вызовом `cargo`:
 
 ```powershell
 $env:RUSTUP_HOME = "D:\Programs\Dev\rustup"

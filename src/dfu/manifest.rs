@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use crate::protocol::commands::FirmwareVersion;
 
-use super::hex_parser::{parse_intel_hex, ParsedFirmwareImage};
 use super::DfuError;
+use super::hex_parser::{ParsedFirmwareImage, parse_intel_hex};
 
 /// Official AttackShark device/firmware catalog JSON endpoint.
 pub const ENV_MODELS_URL: &str = "https://www.xvalleyinno.top/AttackShark/Config/env-models.json";
@@ -274,8 +274,8 @@ pub fn load_local_hex_firmware(path: &Path) -> Result<ParsedFirmwareImage, DfuEr
     parse_intel_hex(&content)
 }
 
-fn load_bundled_mouse_with_version(
-) -> Result<(ParsedFirmwareImage, Option<FirmwareVersion>), DfuError> {
+fn load_bundled_mouse_with_version()
+-> Result<(ParsedFirmwareImage, Option<FirmwareVersion>), DfuError> {
     let image = load_bundled_mouse_firmware()?;
     let version = parse_version_from_filename(DEFAULT_MOUSE_HEX_NAME);
     Ok((image, version))
