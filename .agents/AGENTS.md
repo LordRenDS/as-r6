@@ -4,12 +4,16 @@
 Native minimalist Windows desktop configuration and firmware update utility for the **AttackShark R6** mouse and 8K receiver, written in **Rust**.
 
 ## Tech Stack
+- **Rust**: `edition = "2024"`, MSRV `rust-version = "1.88"`, declarative `[lints]` (`unsafe_code = "forbid"`, Clippy `pedantic`), `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"` for panic recovery)
 - **UI**: `eframe` / `egui` (`egui_extras` for image loaders) — pure Rust dark minimalist UI, no WebView2 dependency
 - **USB HID**: `hidapi` (65-byte HID Feature Reports with Report ID `0x00`)
 - **System Tray & Autostart**: `tray-icon`, `image` (dynamic 32x32 RGBA battery badge), `winreg` (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with `--minimized`)
 - **Firmware OTA/DFU & Storage**: `reqwest` (`rustls`), `serde`, `serde_json`, `rfd`
+- **Build & Packaging**: `build.rs` + `winresource` (Windows `.exe` version/icon metadata from `assets/icons/LogoMain.ico` and `AS_R6_GIT_SHA` dev version suffix)
 
 ## Repository Layout
+- `build.rs`: injects `AS_R6_GIT_SHA` for debug builds and compiles Windows `.exe` version/icon resources
+- `src/lib.rs`: crate root and `format_app_version` / `app_version_label` helpers
 - `src/protocol/` (`mod.rs`, `commands.rs`, `device.rs`): VID/PID discovery, `MI_02` selection, `UsbTopologySnapshot` scanning, 65-byte report builders/parsers, retry state machine, post-burst fresh battery re-read, `R6Device`, `R6DeviceManager`, `MouseState`
 - `src/dfu/` (`mod.rs`, `hex_parser.rs`, `manifest.rs`, `updater.rs`): Intel HEX parser, XOR-`0x55` DFU packet builder, `env-models.json` online fetcher, bundled offline `.hex` recovery, single/dual-MCU DFU orchestrators
 - `src/ui/` (`mod.rs`, `theme.rs`, `i18n.rs`, `worker.rs`, `dashboard.rs`, `performance.rs`, `buttons.rs`, `macros.rs`, `firmware.rs`, `system.rs`): `eframe::App` (`logic` + `ui` on `eframe 0.37`), non-blocking worker with 1s USB topology hotplug & 2s post-connect/wake battery confirmation, calibrated Cyrillic/monospace fonts, vector charging indicator, `numeric_input` widgets, Demo Mode in **System** tab & disconnected banner, bilingual RU/EN UI
