@@ -236,75 +236,141 @@ fn show_sensor_and_power_card(
     view: &mut PerformanceViewState,
     actions: &mut UiActions,
 ) {
+    show_sensor_and_power_card_measured(ui, s, lang, state, view, actions, None);
+}
+
+#[derive(Debug, Default)]
+struct SensorPowerLayoutRects {
+    sleep_pills: Option<egui::Rect>,
+    tracking_pills: Option<egui::Rect>,
+}
+
+fn union_rect(acc: &mut Option<egui::Rect>, rect: egui::Rect) {
+    *acc = Some(match *acc {
+        Some(existing) => existing.union(rect),
+        None => rect,
+    });
+}
+
+fn sensor_setting_row(
+    ui: &mut egui::Ui,
+    label_width: f32,
+    label: &str,
+    add_controls: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_width, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(label);
+            },
+        );
+        ui.add_space(12.0);
+        ui.vertical(add_controls);
+    });
+}
+
+fn show_sensor_and_power_card_measured(
+    ui: &mut egui::Ui,
+    s: &Strings,
+    lang: Language,
+    state: &MouseState,
+    view: &mut PerformanceViewState,
+    actions: &mut UiActions,
+    mut rects: Option<&mut SensorPowerLayoutRects>,
+) {
     theme::card_frame().show(ui, |ui| {
         theme::section_title(ui, s.sensor_power_title);
         ui.add_space(10.0);
 
-        egui::Grid::new("sensor_power_grid")
-            .num_columns(2)
-            .spacing([20.0, 10.0])
-            .show(ui, |ui| {
-                ui.label(s.lod_label);
-                ui.horizontal(|ui| {
-                    for lod in Lod::ALL {
-                        let selected = state.lod == lod;
-                        if theme::pill_button(ui, selected, s.lod_label(lod, lang)).clicked()
-                            && !selected
-                        {
-                            actions.send(WorkerCommand::SetLod(lod));
-                        }
-                    }
-                });
-                ui.end_row();
+        let body_font = egui::TextStyle::Body.resolve(ui.style());
+        let label_width = [
+            s.lod_label,
+            s.debounce_label,
+            s.sleep_time_label,
+            s.tracking_mode,
+        ]
+        .into_iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), body_font.clone(), theme::TEXT_PRIMARY)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max)
+        .ceil();
 
-                ui.label(s.debounce_label);
-                ui.horizontal(|ui| {
-                    let slider = ui.add(
-                        egui::Slider::new(&mut view.draft_debounce_ms, 0..=30).show_value(false),
-                    );
-                    let num = theme::numeric_input(
-                        ui,
-                        "debounce_ms",
-                        &mut view.draft_debounce_ms,
-                        0..=30,
-                        1,
-                        40.0,
-                        Some("ms"),
-                    );
-                    if should_commit(&slider) || num.committed {
-                        actions.send(WorkerCommand::SetDebounce(view.draft_debounce_ms));
+        sensor_setting_row(ui, label_width, s.lod_label, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for lod in Lod::ALL {
+                    let selected = state.lod == lod;
+                    if theme::pill_button(ui, selected, s.lod_label(lod, lang)).clicked()
+                        && !selected
+                    {
+                        actions.send(WorkerCommand::SetLod(lod));
                     }
-                });
-                ui.end_row();
-
-                ui.label(s.sleep_time_label);
-                ui.horizontal_wrapped(|ui| {
-                    for &secs in SLEEP_PRESETS_SECS {
-                        let selected = state.sleep_secs == secs;
-                        let label = s.format_sleep(secs, lang);
-                        if theme::pill_button(ui, selected, &label).clicked() && !selected {
-                            actions.send(WorkerCommand::SetSleepSecs(secs));
-                        }
-                    }
-                });
-                ui.end_row();
-
-                ui.label(s.tracking_mode);
-                ui.horizontal(|ui| {
-                    let choices = [
-                        (0u8, s.tracking_standard),
-                        (1u8, s.tracking_high_speed),
-                        (2u8, s.tracking_gaming),
-                    ];
-                    for (code, label) in choices {
-                        let selected = state.tracking_mode == code;
-                        if theme::pill_button(ui, selected, label).clicked() && !selected {
-                            actions.send(WorkerCommand::SetTrackingMode(code));
-                        }
-                    }
-                });
-                ui.end_row();
+                }
             });
+        });
+        ui.add_space(10.0);
+
+        sensor_setting_row(ui, label_width, s.debounce_label, |ui| {
+            ui.horizontal(|ui| {
+                let slider = ui
+                    .add(egui::Slider::new(&mut view.draft_debounce_ms, 0..=30).show_value(false));
+                let num = theme::numeric_input(
+                    ui,
+                    "debounce_ms",
+                    &mut view.draft_debounce_ms,
+                    0..=30,
+                    1,
+                    40.0,
+                    Some("ms"),
+                );
+                if should_commit(&slider) || num.committed {
+                    actions.send(WorkerCommand::SetDebounce(view.draft_debounce_ms));
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        sensor_setting_row(ui, label_width, s.sleep_time_label, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for &secs in SLEEP_PRESETS_SECS {
+                    let selected = state.sleep_secs == secs;
+                    let label = s.format_sleep(secs, lang);
+                    let resp = theme::pill_button(ui, selected, &label);
+                    if let Some(out) = rects.as_deref_mut() {
+                        union_rect(&mut out.sleep_pills, resp.rect);
+                    }
+                    if resp.clicked() && !selected {
+                        actions.send(WorkerCommand::SetSleepSecs(secs));
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        sensor_setting_row(ui, label_width, s.tracking_mode, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let choices = [
+                    (0u8, s.tracking_standard),
+                    (1u8, s.tracking_high_speed),
+                    (2u8, s.tracking_gaming),
+                ];
+                for (code, label) in choices {
+                    let selected = state.tracking_mode == code;
+                    let resp = theme::pill_button(ui, selected, label);
+                    if let Some(out) = rects.as_deref_mut() {
+                        union_rect(&mut out.tracking_pills, resp.rect);
+                    }
+                    if resp.clicked() && !selected {
+                        actions.send(WorkerCommand::SetTrackingMode(code));
+                    }
+                }
+            });
+        });
 
         ui.add_space(10.0);
         ui.separator();
@@ -391,5 +457,61 @@ mod tests {
         assert_eq!(stages[1].x, 1600);
         resize_dpi_stages(&mut stages, 2);
         assert_eq!(stages.len(), 2);
+    }
+
+    fn measure_sensor_card_rects(lang: Language, panel_width: f32) -> SensorPowerLayoutRects {
+        let ctx = egui::Context::default();
+        theme::configure_theme(&ctx);
+        let s = Strings::for_lang(lang);
+        let state = MouseState {
+            connection_mode: ConnectionMode::Wireless8K,
+            ..MouseState::default()
+        };
+        let mut view = PerformanceViewState::default();
+        view.sync_from_state(&state);
+        let mut actions = UiActions::default();
+        let mut last_rects = SensorPowerLayoutRects::default();
+
+        for _ in 0..2 {
+            let mut rects = SensorPowerLayoutRects::default();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(panel_width, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut full_output = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show_sensor_and_power_card_measured(
+                        ui,
+                        s,
+                        lang,
+                        &state,
+                        &mut view,
+                        &mut actions,
+                        Some(&mut rects),
+                    );
+                });
+            });
+            full_output.textures_delta.clear();
+            last_rects = rects;
+        }
+        last_rects
+    }
+
+    #[test]
+    fn sensor_sleep_timer_wraps_without_overlapping_tracking_mode() {
+        for lang in [Language::Ru, Language::En] {
+            for width in [580.0, 612.0, 900.0] {
+                let rects = measure_sensor_card_rects(lang, width);
+                let sleep = rects.sleep_pills.expect("sleep pills rect");
+                let tracking = rects.tracking_pills.expect("tracking pills rect");
+                assert!(
+                    sleep.max.y <= tracking.min.y,
+                    "overlap at lang={lang:?}, width={width}: sleep={sleep:?}, tracking={tracking:?}"
+                );
+            }
+        }
     }
 }

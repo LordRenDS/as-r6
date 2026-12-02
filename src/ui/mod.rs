@@ -10,7 +10,8 @@ pub mod system;
 pub mod theme;
 pub mod worker;
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use eframe::egui::{self, Color32, Margin, Stroke};
 
@@ -34,8 +35,6 @@ use self::theme::{
     STATUS_AMBER, STATUS_GREEN, TEXT_MUTED, TEXT_PRIMARY,
 };
 use self::worker::{spawn_device_worker, WorkerCommand, WorkerEvent, WorkerHandle};
-
-const TRAY_POLL_WAKEUP: Duration = Duration::from_millis(200);
 
 /// Primary navigation sections in the AttackShark R6 desktop utility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,6 +117,7 @@ pub struct AsR6App {
     window_visible: bool,
     force_hide_frames: u8,
     allow_exit: bool,
+    user_requested_exit: Arc<AtomicBool>,
     dashboard: DashboardViewState,
     performance: PerformanceViewState,
     buttons: ButtonsViewState,
@@ -135,8 +135,34 @@ impl AsR6App {
         tray: Option<TrayController>,
         start_hidden: bool,
     ) -> Self {
+        Self::new_with_exit_flag(
+            cc,
+            settings,
+            tray,
+            start_hidden,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// Initializes the application UI with an external `user_requested_exit` flag used by the
+    /// crash-recovery runner to distinguish explicit user exits from unexpected event-loop exits.
+    #[must_use]
+    pub fn new_with_exit_flag(
+        cc: &eframe::CreationContext<'_>,
+        settings: AppSettings,
+        mut tray: Option<TrayController>,
+        start_hidden: bool,
+        user_requested_exit: Arc<AtomicBool>,
+    ) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::configure_theme(&cc.egui_ctx);
+
+        if let Some(tray_ctrl) = tray.as_mut() {
+            let egui_ctx = cc.egui_ctx.clone();
+            tray_ctrl.install_event_wakeup(move || {
+                egui_ctx.request_repaint();
+            });
+        }
 
         let worker = spawn_device_worker(cc.egui_ctx.clone(), &settings);
 
@@ -152,6 +178,7 @@ impl AsR6App {
             window_visible: !start_hidden,
             force_hide_frames: if start_hidden { 2 } else { 0 },
             allow_exit: false,
+            user_requested_exit,
             dashboard: DashboardViewState::default(),
             performance: PerformanceViewState::default(),
             buttons: ButtonsViewState::default(),
@@ -300,6 +327,7 @@ impl AsR6App {
                 }
                 TrayAction::Exit => {
                     self.allow_exit = true;
+                    self.user_requested_exit.store(true, Ordering::SeqCst);
                     self.worker.shutdown();
                     self.tray = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -316,6 +344,7 @@ impl AsR6App {
                 self.window_visible = false;
             } else {
                 self.allow_exit = true;
+                self.user_requested_exit.store(true, Ordering::SeqCst);
                 self.worker.shutdown();
                 self.tray = None;
             }
@@ -541,14 +570,15 @@ impl eframe::App for AsR6App {
         if self.force_hide_frames > 0 {
             self.force_hide_frames -= 1;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if self.force_hide_frames > 0 {
+                ctx.request_repaint();
+            }
         }
 
         self.drain_worker_events();
         self.process_tray_actions(ctx);
         self.sync_tray();
         self.handle_close_request(ctx);
-
-        ctx.request_repaint_after(TRAY_POLL_WAKEUP);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
