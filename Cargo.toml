@@ -1,7 +1,7 @@
 [package]
 name = "as-r6"
 version = "0.1.1"
-edition = "2021"
+edition = "2026"
 description = "Native desktop configuration and firmware update utility for the AttackShark R6 mouse and 8K receiver"
 license = "MIT"
 
