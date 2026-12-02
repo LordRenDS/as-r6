@@ -295,7 +295,8 @@ impl RealHidTransport {
     pub fn enumerate_devices_with_api(
         api: &mut HidApi,
     ) -> Result<Vec<HidDeviceSummary>, ProtocolError> {
-        api.refresh_devices()?;
+        api.reset_devices()?;
+        api.add_devices(VID_ATTACK_SHARK, 0)?;
         Ok(collect_r6_summaries(api))
     }
 
@@ -339,10 +340,10 @@ impl RealHidTransport {
         for summary in &candidates {
             if let Ok(transport) = Self::open_summary(summary) {
                 let mut desc = [0u8; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
-                if let Ok(len) = transport.device.get_report_descriptor(&mut desc) {
-                    if descriptor_has_feature_report_len(&desc[..len], REPORT_LEN - 1) {
-                        return Ok(transport);
-                    }
+                if let Ok(len) = transport.device.get_report_descriptor(&mut desc)
+                    && descriptor_has_feature_report_len(&desc[..len], REPORT_LEN - 1)
+                {
+                    return Ok(transport);
                 }
                 if fallback.is_none() {
                     fallback = Some(transport);
@@ -446,7 +447,7 @@ pub(crate) fn descriptor_has_feature_report_len(
 pub mod mock {
     use std::collections::VecDeque;
 
-    use super::{normalize_feature_report, HidTransport, ProtocolError, REPORT_LEN, STATUS_OK};
+    use super::{HidTransport, ProtocolError, REPORT_LEN, STATUS_OK, normalize_feature_report};
 
     type RequestHandler =
         Box<dyn FnMut(&[u8; REPORT_LEN]) -> Vec<Result<Vec<u8>, ProtocolError>> + Send>;

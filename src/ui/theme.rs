@@ -3,9 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self,
+    self, Color32, CornerRadius, FontData, FontFamily, FontId, Margin, Stroke, TextStyle, Vec2,
     epaint::text::{FontInsert, FontPriority, FontTweak, InsertFontFamily},
-    Color32, CornerRadius, FontData, FontFamily, FontId, Margin, Stroke, TextStyle, Vec2,
 };
 
 /// Main window background canvas (`#0F1117`).
@@ -143,10 +142,10 @@ fn read_first_existing_font(candidates: &[&'static str]) -> Option<(&'static str
     let dir = windows_fonts_dir();
     for &name in candidates {
         let path: PathBuf = dir.join(name);
-        if Path::new(&path).is_file() {
-            if let Ok(bytes) = std::fs::read(&path) {
-                return Some((name, bytes));
-            }
+        if Path::new(&path).is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            return Some((name, bytes));
         }
     }
     None
@@ -542,12 +541,11 @@ pub fn numeric_input<N: NumericField>(
         }
     } else {
         // Handle focus lost prior to this widget's pass (e.g., Shift+Tab or clicking elsewhere).
-        if !pressed_escape {
-            if let Some(buf) = prior_buffer
+        if !pressed_escape
+            && let Some(buf) = prior_buffer
                 .filter(|b| b.last_external == current && pass_nr.saturating_sub(b.last_pass) <= 1)
-            {
-                bounds.apply(&buf.text, buf.modified, value, &mut current, &mut out);
-            }
+        {
+            bounds.apply(&buf.text, buf.modified, value, &mut current, &mut out);
         }
         (current.to_string(), false)
     };
@@ -642,12 +640,13 @@ pub fn numeric_input<N: NumericField>(
     if resp.has_focus() {
         if text != text_before_edit {
             modified = true;
-            if let Ok(v) = text.parse::<u64>() {
-                if bounds.is_exact_step(v) && v != current {
-                    *value = N::from_u64(v);
-                    current = v;
-                    out.changed = true;
-                }
+            if let Ok(v) = text.parse::<u64>()
+                && bounds.is_exact_step(v)
+                && v != current
+            {
+                *value = N::from_u64(v);
+                current = v;
+                out.changed = true;
             }
         }
         ui.data_mut(|d| {

@@ -193,9 +193,7 @@ pub enum DfuError {
     },
 
     /// Bootloader chunk program or verify operation failed after maximum retries.
-    #[error(
-        "DFU {op} timed out on MCU {dev_id} at address 0x{addr:08X} after {attempts} attempts"
-    )]
+    #[error("DFU {op} timed out on MCU {dev_id} at address 0x{addr:08X} after {attempts} attempts")]
     FlashChunkTimeout {
         /// DFU phase (`"program"` or `"verify"`).
         op: &'static str,
@@ -208,9 +206,7 @@ pub enum DfuError {
     },
 
     /// Timed out waiting for normal application USB PID after exiting bootloader.
-    #[error(
-        "timed out waiting for application PID 0x{expected_pid:04X} after {attempts} attempts"
-    )]
+    #[error("timed out waiting for application PID 0x{expected_pid:04X} after {attempts} attempts")]
     AppDeviceReconnectTimeout {
         /// Expected normal application USB Product ID (`0x0021` or `0x0022`).
         expected_pid: u16,

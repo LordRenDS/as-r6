@@ -6,7 +6,7 @@ use crate::config::{Language, SavedMacro};
 use crate::protocol::commands::{ButtonAction, ButtonId, ConnectionMode, MAX_MACRO_SLOTS};
 use crate::protocol::device::MouseState;
 
-use super::i18n::{format_combo, hid_key_name, mouse_code_name, Strings, HID_KEY_CHOICES};
+use super::i18n::{HID_KEY_CHOICES, Strings, format_combo, hid_key_name, mouse_code_name};
 use super::theme::{self, STATUS_AMBER};
 use super::worker::WorkerCommand;
 use super::{UiActions, ViewContext};

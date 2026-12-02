@@ -8,15 +8,15 @@
 
 use std::time::Duration;
 
-use crate::protocol::commands::{self, build_packet, FirmwareVersion};
+use crate::protocol::commands::{self, FirmwareVersion, build_packet};
 use crate::protocol::device::exchange_hid_with_retry;
 use crate::protocol::{
-    HidTransport, ProtocolError, RealHidTransport, CAT_BOOTLOADER, PID_R6_DONGLE_8K,
-    PID_R6_DONGLE_BL, PID_R6_MOUSE_BL, PID_R6_WIRED, REPORT_LEN, STATUS_ALT_OK, STATUS_OK,
+    CAT_BOOTLOADER, HidTransport, PID_R6_DONGLE_8K, PID_R6_DONGLE_BL, PID_R6_MOUSE_BL,
+    PID_R6_WIRED, ProtocolError, REPORT_LEN, RealHidTransport, STATUS_ALT_OK, STATUS_OK,
     TARGET_DONGLE_MCU0, TARGET_DONGLE_RF_MCU1, TARGET_MOUSE,
 };
 
-use super::hex_parser::{ParsedFirmwareImage, DFU_CHUNK_SIZE, DFU_XOR_KEY};
+use super::hex_parser::{DFU_CHUNK_SIZE, DFU_XOR_KEY, ParsedFirmwareImage};
 use super::{DfuError, DfuPhase, DfuProgress};
 
 /// Bootloader 4 KiB internal write cache window before extra flush wait.
@@ -728,7 +728,7 @@ fn poll_open_pids<O: HidOpener>(
         for &pid in pids {
             match opener.open_pid(pid) {
                 Ok(transport) => return Ok(transport),
-                Err(ProtocolError::DeviceNotFound | ProtocolError::Hid(_)) => continue,
+                Err(ProtocolError::DeviceNotFound | ProtocolError::Hid(_)) => {}
                 Err(err) => return Err(DfuError::Protocol(err)),
             }
         }
@@ -784,10 +784,10 @@ fn poll_bootloader_ready(
         }
         match get_bl_fw_ver(transport, dev_id, timing.common_delay_ms, sleep_fn) {
             Ok(ver) if is_bootloader_version(&ver) => return Ok(ver),
-            Ok(_) => continue,
-            Err(DfuError::Protocol(
+            Ok(_)
+            | Err(DfuError::Protocol(
                 ProtocolError::DeviceBusyTimeout { .. } | ProtocolError::CommandFailed { .. },
-            )) => continue,
+            )) => {}
             Err(err) => return Err(err),
         }
     }
@@ -814,12 +814,11 @@ fn poll_app_firmware_version(
             return Ok(ver);
         }
 
-        if let Some(fallback_id) = fallback_dev_id {
-            if let Some(ver) =
+        if let Some(fallback_id) = fallback_dev_id
+            && let Some(ver) =
                 try_read_nonzero_app_fw(transport, fallback_id, timing.common_delay_ms, sleep_fn)?
-            {
-                return Ok(ver);
-            }
+        {
+            return Ok(ver);
         }
     }
 

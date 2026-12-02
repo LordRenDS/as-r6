@@ -4,8 +4,8 @@ use eframe::egui;
 
 use crate::autostart;
 use crate::config::{
-    default_settings_path, AppSettings, Language, SavedProfile, MAX_BATTERY_POLL_SECS,
-    MIN_BATTERY_POLL_SECS,
+    AppSettings, Language, MAX_BATTERY_POLL_SECS, MIN_BATTERY_POLL_SECS, SavedProfile,
+    default_settings_path,
 };
 use crate::protocol::commands::ConnectionMode;
 use crate::protocol::device::MouseState;
@@ -156,39 +156,37 @@ fn show_backup_card(ui: &mut egui::Ui, s: &Strings, state: &MouseState, actions:
         ui.add_space(8.0);
 
         ui.horizontal_wrapped(|ui| {
-            if ui.button(s.sys_export_json).clicked() {
-                if let Some(path) = rfd::FileDialog::new()
+            if ui.button(s.sys_export_json).clicked()
+                && let Some(path) = rfd::FileDialog::new()
                     .add_filter("JSON", &["json"])
                     .set_file_name(format!("as-r6-profile-{}.json", state.active_profile + 1))
                     .save_file()
+            {
+                match serialize_profile_export(&s.profile_label(state.active_profile), state)
+                    .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
                 {
-                    match serialize_profile_export(&s.profile_label(state.active_profile), state)
-                        .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
-                    {
-                        Ok(()) => actions.info(format!("Exported: {}", path.display())),
-                        Err(err) => actions.error(err),
-                    }
+                    Ok(()) => actions.info(format!("Exported: {}", path.display())),
+                    Err(err) => actions.error(err),
                 }
             }
 
             ui.add_enabled_ui(device_ready, |ui| {
-                if theme::primary_button(ui, s.sys_import_json).clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if theme::primary_button(ui, s.sys_import_json).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
                         .add_filter("JSON", &["json"])
                         .pick_file()
+                {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raw| parse_profile_import(&raw))
                     {
-                        match std::fs::read_to_string(&path)
-                            .map_err(|e| e.to_string())
-                            .and_then(|raw| parse_profile_import(&raw))
-                        {
-                            Ok(imported_state) => {
-                                actions.send(WorkerCommand::ApplyProfileSnapshot(Box::new(
-                                    imported_state,
-                                )));
-                                actions.info(format!("Imported: {}", path.display()));
-                            }
-                            Err(err) => actions.error(err),
+                        Ok(imported_state) => {
+                            actions.send(WorkerCommand::ApplyProfileSnapshot(Box::new(
+                                imported_state,
+                            )));
+                            actions.info(format!("Imported: {}", path.display()));
                         }
+                        Err(err) => actions.error(err),
                     }
                 }
             });

@@ -9,7 +9,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ProtocolError, CAT_BUTTONS, CAT_LIGHTING, CAT_MACROS, CAT_PERFORMANCE, CAT_SYSTEM, REPORT_ID,
+    CAT_BUTTONS, CAT_LIGHTING, CAT_MACROS, CAT_PERFORMANCE, CAT_SYSTEM, ProtocolError, REPORT_ID,
     REPORT_LEN, TARGET_DONGLE_MCU0, TARGET_DONGLE_RF_MCU1, TARGET_MOUSE,
 };
 
@@ -572,9 +572,7 @@ impl ButtonAction {
             (6, [code]) => Self::PowerKey(*code),
             (7, [1]) => Self::DpiStageUp,
             (7, [2]) => Self::DpiStageDown,
-            (7, [5, hi, lo]) | (7, [5, hi, lo, _, _]) => {
-                Self::DpiLock(u16::from_be_bytes([*hi, *lo]))
-            }
+            (7, [5, hi, lo] | [5, hi, lo, _, _]) => Self::DpiLock(u16::from_be_bytes([*hi, *lo])),
             (7, [6]) => Self::DpiCycleUp,
             (7, [7]) => Self::DpiCycleDown,
             (8, [code]) => Self::ProfileAction(*code),
@@ -953,8 +951,7 @@ pub fn build_set_active_dpi_stage(
     let p = wire_profile(profile)?;
     if usize::from(stage) >= MAX_DPI_STAGES {
         return Err(ProtocolError::InvalidArgument(format!(
-            "DPI stage index must be 0..{}, got {stage}",
-            MAX_DPI_STAGES
+            "DPI stage index must be 0..{MAX_DPI_STAGES}, got {stage}"
         )));
     }
     Ok(build_profile_set_u8(
@@ -1724,7 +1721,9 @@ mod tests {
 
         let factory = build_factory_reset();
         assert_eq!(
-            (factory[3], factory[4], factory[5], factory[6], factory[7], factory[8]),
+            (
+                factory[3], factory[4], factory[5], factory[6], factory[7], factory[8]
+            ),
             (2, 2, 0, 0x00, 0xC0, 1)
         );
 
@@ -1838,14 +1837,18 @@ mod tests {
 
         let lod_set = build_set_lod(0, Lod::Mm0_7).unwrap();
         assert_eq!(
-            (lod_set[3], lod_set[4], lod_set[5], lod_set[6], lod_set[7], lod_set[8]),
+            (
+                lod_set[3], lod_set[4], lod_set[5], lod_set[6], lod_set[7], lod_set[8]
+            ),
             (2, 2, 1, 0x08, 1, 0x87)
         );
         assert_eq!(parse_lod(&lod_set).unwrap(), Lod::Mm0_7);
 
         let led_set = build_set_dongle_led(2, true).unwrap();
         assert_eq!(
-            (led_set[3], led_set[4], led_set[5], led_set[6], led_set[7], led_set[8]),
+            (
+                led_set[3], led_set[4], led_set[5], led_set[6], led_set[7], led_set[8]
+            ),
             (0, 2, 2, 0x04, 3, 1)
         );
         assert!(parse_profile_bool(&led_set));
@@ -1966,9 +1969,11 @@ mod tests {
         assert!(bytes.windows(2).any(|w| w == [0x20, 0xFF]));
         assert!(bytes.windows(3).any(|w| w == [0x21, 0xFF, 0xFF]));
         assert!(bytes.windows(4).any(|w| w == [0x22, 0xFF, 0xFF, 0xFF]));
-        assert!(bytes
-            .windows(5)
-            .any(|w| w == [0x23, 0x12, 0x34, 0x56, 0x78]));
+        assert!(
+            bytes
+                .windows(5)
+                .any(|w| w == [0x23, 0x12, 0x34, 0x56, 0x78])
+        );
 
         let decoded = decode_macro_events(&bytes).unwrap();
         assert_eq!(decoded, events);

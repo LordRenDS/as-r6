@@ -7,8 +7,8 @@ use std::io;
 use std::path::Path;
 
 use thiserror::Error;
-use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
 use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
 
 /// Windows Registry Run subkey path under `HKEY_CURRENT_USER`.
 pub const RUN_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";

@@ -185,13 +185,13 @@ pub fn load_from_path(path: &Path) -> Result<AppSettings, ConfigError> {
 
 /// Serializes `settings` as pretty JSON to `path`, creating missing parent directories automatically.
 pub fn save_to_path(path: &Path, settings: &AppSettings) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
     }
 
     let normalized = settings.normalized();
